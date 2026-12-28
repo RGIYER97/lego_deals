@@ -1,0 +1,704 @@
+"""SQLite state, discovery, and local alerts shared by the UI and scheduled runner."""
+
+import csv
+import fcntl
+import os
+import sqlite3
+from collections import defaultdict
+from contextlib import ExitStack, closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from statistics import median
+from time import time
+
+import httpx
+from dotenv import load_dotenv
+from pydantic import TypeAdapter
+
+import sources
+from deals import GRADES, Benchmark, D, Offer, Result, Set, Settings, evaluate, issues
+
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env")
+HOME = Path(os.getenv("LEGO_DATA_DIR", ROOT / "data"))
+HOUR = 3600
+DAY = 24 * HOUR
+year_catalog = TypeAdapter(list[Set])
+MIN_ALERT_PIECES = 201
+MIN_ALERT_DISCOUNT = 30
+
+
+def alert_ceiling(item):
+    return item.msrp * (100 - MIN_ALERT_DISCOUNT) / 100
+
+
+def connect(path=None):
+    if path is None:
+        HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = HOME / "deals.sqlite"
+    db = sqlite3.connect(path, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS catalog(number TEXT PRIMARY KEY, doc TEXT, enriched INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS brickset_years(year INTEGER PRIMARY KEY, fetched INTEGER, sets BLOB);
+    CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY, doc TEXT);
+    CREATE TABLE IF NOT EXISTS watch(number TEXT PRIMARY KEY, target TEXT);
+    CREATE TABLE IF NOT EXISTS item_watch(number TEXT PRIMARY KEY, target TEXT);
+    CREATE TABLE IF NOT EXISTS target_hits(number TEXT, condition TEXT, basis TEXT, price TEXT, PRIMARY KEY(number,condition,basis));
+    CREATE TABLE IF NOT EXISTS offers(key TEXT PRIMARY KEY, number TEXT, origin TEXT, zip TEXT, seen INTEGER, doc TEXT);
+    CREATE TABLE IF NOT EXISTS history(key TEXT, number TEXT, condition TEXT, seen INTEGER, price TEXT, PRIMARY KEY(key,seen));
+    CREATE TABLE IF NOT EXISTS item_history(key TEXT, number TEXT, condition TEXT, seen INTEGER, price TEXT, PRIMARY KEY(key,seen));
+    CREATE INDEX IF NOT EXISTS history_sets ON history(number,condition,seen);
+    CREATE INDEX IF NOT EXISTS item_history_sets ON item_history(number,condition,seen);
+    CREATE TABLE IF NOT EXISTS benchmarks(number TEXT, condition TEXT, seen INTEGER, doc TEXT, PRIMARY KEY(number,condition));
+    CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, number TEXT, condition TEXT, key TEXT, seller TEXT, total TEXT, seen INTEGER, summary TEXT, url TEXT);
+    CREATE TABLE IF NOT EXISTS runs(source TEXT PRIMARY KEY, seen INTEGER, status TEXT);
+    CREATE TABLE IF NOT EXISTS checked_sets(number TEXT PRIMARY KEY, seen INTEGER);
+    """)
+    if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+        with db:
+            db.execute("""INSERT OR IGNORE INTO item_history
+                SELECT key,number,'Sealed',seen,json_extract(doc,'$.price')
+                FROM offers WHERE key LIKE 'Live:Brick Owl:%' AND json_extract(doc,'$.condition')='Sealed'""")
+            db.execute("PRAGMA user_version=1")
+    if not db.execute("SELECT 1 FROM catalog LIMIT 1").fetchone():
+        with (ROOT / "catalog.csv").open() as f, db:
+            for row in csv.DictReader(f):
+                save_item(db, Set(**row))
+    return db
+
+
+def save_item(db, item, stamp=0):
+    db.execute(
+        "INSERT OR REPLACE INTO catalog VALUES (?,?,?)",
+        (item.number, item.model_dump_json(), stamp),
+    )
+
+
+def catalog(db):
+    return {
+        r["number"]: Set.model_validate_json(r["doc"])
+        for r in db.execute("SELECT * FROM catalog ORDER BY number")
+    }
+
+
+def release_years():
+    year = datetime.now().year
+    return range(year, year - 10, -1)
+
+
+def brickset_year(db, client, year):
+    cached = db.execute(
+        "SELECT sets FROM brickset_years WHERE year=? AND fetched>=?",
+        (year, int(time()) - 7 * DAY),
+    ).fetchone()
+    if cached:
+        return year_catalog.validate_json(cached[0])
+    items = list(sources.brickset(client, year))
+    if items:
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO brickset_years VALUES (?,?,?)",
+                (year, int(time()), year_catalog.dump_json(items)),
+            )
+    return items
+
+
+def add_releases(db, releases):
+    # Only fill missing ages on existing records, including manually verified prices.
+    with db:
+        before = db.total_changes
+        db.executemany(
+            "INSERT INTO catalog(number, doc) VALUES (?,?) ON CONFLICT(number) DO NOTHING",
+            [(item.number, item.model_dump_json()) for item in releases],
+        )
+        added = db.total_changes - before
+        db.executemany(
+            """UPDATE catalog SET doc=json_set(doc, '$.min_age', ?)
+               WHERE number=? AND json_extract(doc, '$.min_age') IS NULL""",
+            [(item.min_age, item.number) for item in releases if item.min_age is not None],
+        )
+    return added
+
+
+def settings(db):
+    row = db.execute("SELECT doc FROM config WHERE id=1").fetchone()
+    return Settings.model_validate_json(row[0]) if row else Settings()
+
+
+def save_config(db, cfg):
+    with db:
+        db.execute("INSERT OR REPLACE INTO config VALUES(1,?)", (cfg.model_dump_json(),))
+
+
+def watchlist(db):
+    return {n: D(t) if t else None for n, t in db.execute("SELECT * FROM watch")}
+
+
+def item_targets(db):
+    return {n: D(t) for n, t in db.execute("SELECT * FROM item_watch")}
+
+
+def save_watch(db, number, delivered, item_price):
+    delivered = D(str(delivered)) if delivered else None
+    item_price = D(str(item_price)) if item_price else None
+    current = watchlist(db)
+    if (
+        number in current
+        and current[number] == delivered
+        and item_targets(db).get(number) == item_price
+    ):
+        return
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO watch VALUES(?,?)",
+            (number, str(delivered) if delivered else None),
+        )
+        db.execute("DELETE FROM item_watch WHERE number=?", (number,))
+        if item_price:
+            db.execute("INSERT INTO item_watch VALUES(?,?)", (number, str(item_price)))
+        db.execute("DELETE FROM target_hits WHERE number=? AND basis!='catalog'", (number,))
+
+
+def remove_watch(db, number):
+    with db:
+        db.execute("DELETE FROM watch WHERE number=?", (number,))
+        db.execute("DELETE FROM item_watch WHERE number=?", (number,))
+        db.execute("DELETE FROM target_hits WHERE number=? AND basis!='catalog'", (number,))
+
+
+def key_for(o, origin):
+    return f"{origin}:{o.market}:{o.id}"
+
+
+def record(db, number, o, origin, zipcode, stamp):
+    key = key_for(o, origin)
+    db.execute(
+        "INSERT OR REPLACE INTO offers VALUES (?,?,?,?,?,?)",
+        (key, number, origin, zipcode, stamp, o.model_dump_json()),
+    )
+    if not o.active or not o.fixed or o.condition == "Unknown":
+        return
+    item = Set.model_validate_json(
+        db.execute("SELECT doc FROM catalog WHERE number=?", (number,)).fetchone()[0]
+    )
+    if issues(item, o.title, o.condition):
+        return
+    if (o.domestic and not o.concerns) or (
+        origin == "Live" and o.market in ("Brick Owl", "Amazon")
+    ):
+        db.execute(
+            "INSERT OR REPLACE INTO item_history VALUES(?,?,?,?,?)",
+            (key, number, o.condition, stamp, str(o.price)),
+        )
+    if o.total is not None and o.domestic and not o.concerns:
+        db.execute(
+            "INSERT OR REPLACE INTO history VALUES(?,?,?,?,?)",
+            (key, number, o.condition, stamp, str(o.total)),
+        )
+
+
+def observations(db, number, condition, now, item_only):
+    table = "item_history" if item_only else "history"
+    rows = db.execute(
+        f"""SELECT seen, MIN(CAST(price AS REAL)) FROM {table}
+        WHERE number=? AND condition=? AND seen BETWEEN ? AND ? GROUP BY seen ORDER BY seen""",
+        (number, condition, now - 180 * DAY, now),
+    )
+    return [(seen, D(str(price))) for seen, price in rows]
+
+
+def price_windows(prices, now):
+    for days in (30, 90, 180):
+        values = [price for seen, price in prices if now - days * DAY <= seen <= now]
+        yield {
+            "Window": f"{days} days",
+            "Checks": len(values),
+            "Low": min(values) if values else None,
+            "Average": sum(values) / len(values) if values else None,
+            "Change": 100 * (values[-1] / values[0] - 1) if len(values) > 1 else None,
+        }
+
+
+def benchmark(db, number, condition, stamp):
+    row = db.execute(
+        "SELECT doc FROM benchmarks WHERE number=? AND condition=? AND seen>=?",
+        (number, condition, stamp - 7 * DAY),
+    ).fetchone()
+    return Benchmark.model_validate_json(row[0]) if row and row[0] else None
+
+
+def listings(db, cfg, stamp=None):
+    if stamp is None:
+        stamp = int(time())
+    items = catalog(db)
+    rates = defaultdict(list)
+    for item in items.values():
+        rates[item.theme].append(item.msrp / item.pieces)
+    themes = {theme: median(values) for theme, values in rates.items() if len(values) >= 2}
+    lows = {}
+    result = []
+    for key, number, origin, zipcode, seen, doc in db.execute("SELECT * FROM offers"):
+        item = items[number]
+        o = Offer.model_validate_json(doc)
+        if stamp - seen > lifetime(o, origin):
+            o.concerns.append("Stale • recheck availability")
+        if cfg.zip_code != zipcode or not zipcode:
+            o.concerns.append("Recheck destination ZIP")
+        b = benchmark(db, number, o.condition, stamp)
+        basis = o.total is None
+        lookup = (number, o.condition, seen, basis)
+        if lookup not in lows:
+            prices = observations(db, number, o.condition, seen - 1, basis)
+            lows[lookup] = min((p for _, p in prices), default=None)
+        r = evaluate(item, o, cfg, b, lows[lookup], themes.get(item.theme))
+        result.append((item, o, r, b, origin, seen))
+    result.sort(
+        key=lambda x: (
+            GRADES.index(x[2].grade) if x[2].grade in GRADES else 6,
+            -(x[2].discount or 0),
+            x[1].total or 0,
+        )
+    )
+    return result
+
+
+def lifetime(offer, origin):
+    return DAY if origin == "Manual" or offer.market == "Amazon" else 5 * HOUR
+
+
+def save_prices(db, item, data, links, zipcode, stamp):
+    count = 0
+    with db:
+        for name, (price, shipping, fees) in data.items():
+            if price is None:
+                continue
+            offer = Offer(
+                id=manual_id(name, item.number),
+                market=name,
+                url=links[name],
+                title=f"LEGO {item.variant} {item.name} sealed",
+                condition="Sealed",
+                price=price,
+                shipping=shipping,
+                fees=fees,
+                domestic=True,
+            )
+            record(db, item.number, offer, "Manual", zipcode, stamp)
+            count += 1
+    return count
+
+
+def current_quotes(entries, now):
+    for entry in entries:
+        item, offer, result, _, origin, seen = entry
+        if offer.condition == "Unknown":
+            continue
+        if not offer.active or not offer.fixed or issues(item, offer.title, offer.condition):
+            continue
+        if now - seen > lifetime(offer, origin) or "Recheck destination ZIP" in result.reasons:
+            continue
+        yield entry
+
+
+def store_quotes(db, cfg, number, now):
+    quotes = [
+        entry
+        for entry in current_quotes(listings(db, cfg, now), now)
+        if entry[0].number == number and entry[1].condition == "Sealed"
+    ]
+    return sorted(quotes, key=lambda e: (e[1].total or D("Infinity"), e[1].price))
+
+
+@dataclass
+class Discount:
+    item: Set
+    offer: Offer
+    result: Result
+    price: D
+    saved: D
+    percent: D
+    origin: str
+    seen: int
+
+    @property
+    def rank(self):
+        return self.price, -self.result.score, -self.seen
+
+
+def advertised_condition(offer, origin):
+    if offer.market == "Amazon" and origin == "Live":
+        return "Unconfirmed new"
+    return offer.condition
+
+
+def discounts(
+    entries,
+    numbers,
+    now,
+    *,
+    delivered,
+    percent=0,
+    budget=None,
+    savings=0,
+    markets=(),
+    conditions=(),
+    free_shipping=False,
+    qualified=False,
+    min_score=0,
+):
+    """Filter offers before picking the cheapest matching quote per set."""
+    best = {}
+    for item, offer, result, _, origin, seen in current_quotes(entries, now):
+        if item.number not in numbers or (markets and offer.market not in markets):
+            continue
+        if conditions and advertised_condition(offer, origin) not in conditions:
+            continue
+        if free_shipping and offer.shipping != 0:
+            continue
+        if (qualified and not result.qualifies) or result.score < min_score:
+            continue
+        price = offer.total if delivered else offer.price
+        if price is None or price >= item.msrp or (budget is not None and price > budget):
+            continue
+        saved = item.msrp - price
+        discount = 100 * saved / item.msrp
+        if saved < savings or discount < percent:
+            continue
+        match = Discount(item, offer, result, price, saved, discount, origin, seen)
+        if item.number not in best or match.rank < best[item.number].rank:
+            best[item.number] = match
+    return sorted(best.values(), key=lambda match: -match.percent)
+
+
+def best_target_prices(entries, watched, item_limits, stamp):
+    best = {}
+    for item, offer, result, _, origin, seen in entries:
+        if (
+            origin != "Live"
+            or item.pieces < MIN_ALERT_PIECES
+            or not offer.active
+            or not offer.fixed
+        ):
+            continue
+        if seen != stamp and not (offer.market == "Amazon" and stamp - DAY <= seen <= stamp):
+            continue
+        if offer.condition == "Unknown" or issues(item, offer.title, offer.condition):
+            continue
+        if (
+            "Condition outside preferences" in result.reasons
+            or "Recheck destination ZIP" in result.reasons
+        ):
+            continue
+        if offer.market not in ("Brick Owl", "Amazon") and (offer.concerns or not offer.domestic):
+            continue
+
+        delivered = watched.get(item.number)
+        item_limit = item_limits.get(item.number)
+        price = offer.total if offer.total is not None else offer.price
+        ceiling = alert_ceiling(item)
+        # Explicit targets can narrow the catalog rule. Unknown delivery costs
+        # can satisfy an item target, never a delivered target.
+        limits = []
+        if delivered and offer.total is not None:
+            limits.append(("delivered", delivered, offer.total))
+        if item_limit:
+            limits.append(("item", item_limit, offer.price))
+        if not delivered and not item_limit:
+            limits.append(("catalog", None, price))
+        for basis, limit, target_price in limits:
+            key = (item.number, offer.condition, basis)
+            meets = price <= ceiling and (limit is None or target_price <= limit)
+            rank = (not meets, price, -result.score)
+            if key not in best or rank < best[key][0]:
+                best[key] = rank, limit, item, offer, result
+    return best
+
+
+def notify(db, entries, watched, stamp):
+    messages = []
+    best = best_target_prices(entries, watched, item_targets(db), stamp)
+    alerted = set()
+    for key, (rank, limit, item, offer, result) in best.items():
+        missed, price, _ = rank
+        lookup = "number=? AND condition=? AND basis=?"
+        if missed:
+            db.execute("DELETE FROM target_hits WHERE " + lookup, key)
+            continue
+        last = db.execute("SELECT price FROM target_hits WHERE " + lookup, key).fetchone()
+        seller = offer.market + ":" + offer.seller
+        if last and price > D(last[0]) * D(".95"):
+            if key[2] != "catalog" or price >= D(last[0]):
+                continue
+            previous = db.execute(
+                "SELECT seller FROM notices WHERE number=? AND condition=? ORDER BY id DESC LIMIT 1",
+                (item.number, offer.condition),
+            ).fetchone()
+            if previous and previous[0] == seller:
+                continue
+        db.execute("INSERT OR REPLACE INTO target_hits VALUES(?,?,?,?)", (*key, str(price)))
+        # Removing a watch must not repeat a price already reported for that set.
+        if limit:
+            db.execute(
+                "INSERT OR REPLACE INTO target_hits VALUES(?,?,'catalog',?)",
+                (item.number, offer.condition, str(price)),
+            )
+        listing_key = key_for(offer, "Live")
+        if listing_key in alerted:
+            continue
+        alerted.add(listing_key)
+        basis = "item before shipping and fees" if offer.total is None else "delivered"
+        reference = "MSRP" if item.verified else "catalog retail · verify MSRP"
+        percent = 100 * (item.msrp - price) / item.msrp
+        summary = (
+            f"{item.number} {item.name} · {item.pieces:,} pieces · {percent:.1f}% off · "
+            f"${price:.2f} {basis} · ${item.msrp:.2f} {reference} · {offer.market} · "
+            f"{advertised_condition(offer, 'Live')}"
+        )
+        if limit:
+            summary += f" · {key[2]} target ${limit:.2f}"
+        if result.reasons:
+            summary += " · verify at checkout"
+        db.execute(
+            "INSERT INTO notices(number,condition,key,seller,total,seen,summary,url) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                item.number,
+                offer.condition,
+                listing_key,
+                seller,
+                str(offer.total) if offer.total is not None else None,
+                stamp,
+                summary,
+                offer.url,
+            ),
+        )
+        messages.append(summary)
+    return messages
+
+
+def status(db, source, value):
+    db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?)", (source, int(time()), value))
+
+
+def clear_live(db, market, only):
+    sql = "DELETE FROM offers WHERE origin='Live' AND key LIKE ?"
+    pattern = f"Live:{market}:%"
+    if only is None:
+        db.execute(sql, (pattern,))
+    else:
+        db.executemany(sql + " AND number=?", [(pattern, n) for n in only])
+
+
+def scope_label(only):
+    if not only:
+        return ""
+    return f"Set {only[0]} · " if len(only) == 1 else f"{len(only)} sets · "
+
+
+def refresh_amazon(db, client, items, zipcode, stamp, only=None):
+    try:
+        discounts = sources.amazon_discounts(client, {i.number: i for i in items}, stamp)
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, ArithmeticError) as exc:
+        with db:
+            clear_live(db, "Amazon", only)
+            status(db, "Amazon via Brickset", "Failed · " + sources.message(exc))
+        return
+    with db:
+        clear_live(db, "Amazon", only)
+        for number, (published, offer) in discounts.items():
+            record(db, number, offer, "Live", zipcode, published)
+        scope = scope_label(only)
+        status(db, "Amazon via Brickset", f"{scope}{len(discounts)} matching discounts · past 24h")
+
+
+def sync(db, only=None):
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (HOME / "refresh.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []
+        return refresh(db, only)
+
+
+def refresh(db, only=None):
+    cfg = settings(db)
+    if not cfg.zip_code:
+        return []
+    stamp = int(time())
+    watched = watchlist(db)
+    sets = catalog(db)
+    if isinstance(only, str):
+        only = [only]
+    items = (
+        [sets[n] for n in only]
+        if only is not None
+        else [
+            s
+            for s in sets.values()
+            if s.number in watched or not cfg.themes or s.theme in cfg.themes
+        ]
+    )
+    if not items:
+        return []
+    # Rotate through the catalog while prioritizing the watchlist.
+    day = stamp // DAY
+    batch = stamp // (4 * HOUR)
+
+    def rotate(group, n):
+        if not group:
+            return []
+        start = (batch * n) % len(group)
+        return (group[start:] + group[:start])[:n]
+
+    watches = rotate([s for s in items if s.number in watched], 25)
+    other = [s for s in items if s.number not in watched]
+    selected = watches + rotate(other, 40)
+    notices = []
+    with ExitStack() as stack:
+        client = stack.enter_context(
+            httpx.Client(timeout=15, headers={"User-Agent": "PersonalLEGODealFinder/1.0"})
+        )
+        if sources.ready("Brickset"):
+            refresh_amazon(db, client, items, cfg.zip_code, stamp, only)
+        for source in ["BrickEconomy", "BrickLink", "eBay", "Brick Owl"]:
+            if source == "eBay" and sources.ebay_sandbox():
+                with db:
+                    status(db, source, "Sandbox keys · live search disabled")
+                continue
+            if not sources.ready(source):
+                with db:
+                    status(db, source, "Credentials needed")
+                continue
+            try:
+                offers = {}
+                done = 0
+                note = ""
+                if source == "BrickEconomy":
+                    used = db.execute(
+                        "SELECT COUNT(*) FROM catalog WHERE enriched>=?", (day * DAY,)
+                    ).fetchone()[0]
+                    for item in selected:
+                        if used >= 90 or done >= 15:
+                            break
+                        if (
+                            db.execute(
+                                "SELECT enriched FROM catalog WHERE number=?", (item.number,)
+                            ).fetchone()[0]
+                            > stamp - 7 * DAY
+                        ):
+                            continue
+                        enriched = sources.economy(client, item)
+                        with db:
+                            save_item(db, enriched, stamp)
+                        done += 1
+                        used += 1
+                    updated = catalog(db)
+                    items = [updated[i.number] for i in items]
+                elif source == "BrickLink":
+                    bl = stack.enter_context(sources.bricklink_client())
+                    for item in selected:
+                        for cond in ["Sealed", "Complete used"] if cfg.used else ["Sealed"]:
+                            if db.execute(
+                                "SELECT 1 FROM benchmarks WHERE number=? AND condition=? AND seen>?",
+                                (item.number, cond, stamp - DAY),
+                            ).fetchone():
+                                continue
+                            b = sources.sold(bl, item, cond)
+                            with db:
+                                db.execute(
+                                    "INSERT OR REPLACE INTO benchmarks VALUES(?,?,?,?)",
+                                    (item.number, cond, stamp, b.model_dump_json() if b else None),
+                                )
+                            done += 1
+                elif source == "eBay":
+                    api = sources.Ebay(client, cfg.zip_code)
+                    item_limits = item_targets(db)
+                    targets = {
+                        n: max(goal or 0, item_limits.get(n, 0)) for n, goal in watched.items()
+                    }
+                    for item in items:
+                        if item.pieces >= MIN_ALERT_PIECES:
+                            targets[item.number] = max(
+                                alert_ceiling(item), targets.get(item.number, 0)
+                            )
+                    # Search recent listings, then probe watched sets and rotating catalog sets by price.
+                    queries = [("LEGO sealed" if not cfg.used else "LEGO", items, "newlyListed")]
+                    if only:
+                        queries = []
+                        for item in items:
+                            targets[item.number] = max(item.msrp, targets.get(item.number, 0))
+                    queries.extend(
+                        (f"LEGO {s.code}", [s], "price")
+                        for s in (items if only else watches + rotate(other, 10))
+                    )
+                    for q, scope, sort in queries:
+                        for n, o in api.search(scope, cfg, q, sort, targets):
+                            if o.id not in offers or len(o.concerns) < len(
+                                offers[o.id][1].concerns
+                            ):
+                                offers[o.id] = (n, o)
+                    if api.review_error:
+                        note = " • comments unavailable: " + api.review_error
+                else:
+                    for item in selected:
+                        for o in sources.owl(client, item):
+                            offers[o.id] = (item.number, o)
+                if source in ("eBay", "Brick Owl"):
+                    with db:
+                        clear_live(db, source, only)
+                        for n, o in offers.values():
+                            record(db, n, o, "Live", cfg.zip_code, stamp)
+                        checked = selected if source == "Brick Owl" else watches + rotate(other, 10)
+                        db.executemany(
+                            "INSERT OR REPLACE INTO checked_sets VALUES(?,?)",
+                            [(s.number, stamp) for s in checked],
+                        )
+                    done = len(offers)
+                with db:
+                    status(
+                        db,
+                        source,
+                        scope_label(only)
+                        + f"{done} {'listings' if source in ('eBay', 'Brick Owl') else 'updates'}"
+                        + note,
+                    )
+            except (
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+                ArithmeticError,
+                httpx.HTTPError,
+            ) as exc:
+                with db:
+                    if source in ("eBay", "Brick Owl"):
+                        clear_live(db, source, only)
+                    status(db, source, "Failed • " + sources.message(exc))
+    with db:
+        db.execute("DELETE FROM history WHERE seen<?", (stamp - 180 * DAY,))
+        db.execute("DELETE FROM item_history WHERE seen<?", (stamp - 180 * DAY,))
+        db.execute("DELETE FROM offers WHERE seen<?", (stamp - 7 * DAY,))
+        entries = listings(db, cfg, stamp)
+        if only:
+            entries = [entry for entry in entries if entry[0].number in only]
+        notices = notify(db, entries, watchlist(db), stamp)
+    return notices
+
+
+def manual_id(market, url):
+    return sha256((market + url).encode()).hexdigest()[:22]
+
+
+def when(stamp):
+    return datetime.fromtimestamp(stamp, UTC).astimezone().strftime("%b %d, %H:%M")
+
+
+if __name__ == "__main__":
+    with closing(connect()) as db:
+        for msg in sync(db):
+            print(msg)
+        for src, t, info in db.execute("SELECT * FROM runs"):
+            print(when(t), src, info)

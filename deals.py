@@ -1,0 +1,318 @@
+"""Pure matching and price rules. All monetary inputs are USD, before tax."""
+
+import re
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+Money = Annotated[Decimal, Field(ge=0, max_digits=11, decimal_places=2)]
+Number = Annotated[str, Field(pattern=r"^\d{3,7}(-[1-9]\d?)?$")]
+Condition = Literal["Sealed", "Complete used", "Unknown"]
+D = Decimal
+CENT = D(".01")
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(
+        str_strip_whitespace=True, extra="forbid", allow_inf_nan=False, validate_default=True
+    )
+
+
+class Set(Model):
+    number: Number
+    name: str = Field(min_length=1)
+    theme: str = Field(min_length=1)
+    year: int = Field(ge=1949, le=2100)
+    pieces: int = Field(gt=0)
+    min_age: float | None = Field(default=None, gt=0, le=99)
+    msrp: Money = Field(gt=0)
+    source: str = "Manual"
+    retired: bool | None = None
+    estimate: Money | None = None
+    verified: bool = True
+
+    @field_validator("min_age", mode="before")
+    @classmethod
+    def optional_age(cls, value):
+        return None if value == "" else value
+
+    @property
+    def code(self):
+        return self.number.split("-")[0]
+
+    @property
+    def variant(self):
+        return self.number if "-" in self.number else self.number + "-1"
+
+
+class Tier(Model):
+    percent: D = Field(ge=0, le=100)
+    savings: Money
+
+
+BANDS = [(400, 20, 100), (200, 25, 50), (100, 25, 25), (50, 30, 15), (0, 35, 10)]
+
+
+class Settings(Model):
+    zip_code: str = Field(default="", pattern=r"^(\d{5})?$")
+    positive: D = Field(default=99, ge=0, le=100)
+    feedback: int = Field(default=100, ge=1)
+    tiers: list[Tier] = Field(
+        default_factory=lambda: [Tier(percent=p, savings=s) for _, p, s in BANDS],
+        min_length=5,
+        max_length=5,
+    )
+    themes: list[str] = []
+    used: bool = False
+
+    def tier(self, msrp):
+        return next(t for (low, _, _), t in zip(BANDS, self.tiers) if msrp >= low)
+
+    def ceiling(self, msrp):
+        tier = self.tier(msrp)
+        return min(msrp - tier.savings, msrp * (100 - tier.percent) / 100).quantize(
+            CENT, rounding=ROUND_FLOOR
+        )
+
+
+class Offer(Model):
+    id: str = Field(min_length=1)
+    market: Literal[
+        "eBay", "Brick Owl", "BrickLink", "Amazon", "Target", "Walmart", "LEGO", "Other"
+    ]
+    title: str = Field(min_length=1)
+    url: str = ""
+    price: Money = Field(gt=0)
+    shipping: Money | None = None
+    fees: Money | None = None
+    condition: Condition = "Unknown"
+    seller: str = ""
+    positive: D | None = Field(default=None, ge=0, le=100)
+    feedback: int | None = Field(default=None, ge=0)
+    domestic: bool = False
+    fixed: bool = True
+    protected: bool | None = None
+    active: bool = True
+    concerns: list[str] = []
+    comments_checked: int | None = None
+    image: str = ""
+
+    @field_validator("url", "image")
+    @classmethod
+    def safe(cls, v):
+        if v and (
+            urlsplit(v).scheme != "https" or not urlsplit(v).hostname or any(c.isspace() for c in v)
+        ):
+            raise ValueError("Use an HTTPS link")
+        return v
+
+    @property
+    def total(self):
+        if self.shipping is not None and self.fees is not None:
+            return self.price + self.shipping + self.fees
+
+
+class Benchmark(Model):
+    median: D = Field(gt=0)
+    count: int = Field(ge=1)
+
+
+EXCLUDE = re.compile(
+    r"\b(?:"
+    r"(?:box|stand|packaging|instructions?|manuals?|minifig(?:ure)?s?|lights?|parts?|bag) only|"
+    r"only (?:box|minifigures)|empty|box and instructions only|instructions and box|just the box|"
+    r"(?:no|without|missing|minus|excludes?|w o) (?:\w+ ){0,2}(?:minifig(?:ure)?s?|figs?|figures?|bags?|pieces?|parts?|box)|"
+    r"display (?:case|stand|box)|not included|does not include|lighting system|illumination kit|"
+    r"counterfeit|lepin|fake|clone|loose bricks|no lego|case for|not lego|mini build|"
+    r"read description|not complete|incomplete|broken seals?|(?:lighting|light|led) kit|"
+    r"compatible|moc|custom|replacement|replica|knockoff|non lego|digital|pre ?order|presale|"
+    r"choose|pick one|bundle|lot of|alternative bricks|re ?sealed|for lego|acrylic case|"
+    r"wall mount|sticker sheet|accessor(?:y|ies))\b"
+)
+UNSEALED = re.compile(
+    r"\b(?:open(?:ed)?|unsealed|used|pre owned|broken seal|loose|damaged seals?|missing|no seals?|not sealed)\b"
+)
+SEALED = re.compile(r"\b(?:sealed|misb|nisb|bnib sealed)\b")
+
+
+def clean(v):
+    return re.sub(r"[^a-z0-9]+", " ", v.lower()).strip()
+
+
+def issues(item, title, condition):
+    words = clean(title)
+    # An official name such as "Clone Scout Walker" can contain a screening keyword.
+    screened = (
+        words.replace(clean(item.name), "set name", 1)
+        if "clone" in clean(item.name).split()
+        else words
+    )
+    if EXCLUDE.search(screened) or "w/o minifig" in title.lower():
+        return "Accessory, partial set or ambiguous listing"
+    ids = re.findall(r"(?<![a-z0-9])([0-9]{3,7}(?:-[0-9]+)?)(?![a-z0-9])", title.lower())
+    allowed = {item.variant}
+    if item.variant.endswith("-1"):
+        allowed.add(item.code)
+    if allowed.isdisjoint(ids):
+        return "Check set number"
+    if (
+        "lego" not in words.split()
+        or not clean(item.name)
+        or f" {clean(item.name)} " not in f" {words} "
+    ):
+        return "Confirm brand and set name"
+    if condition == "Sealed" and (UNSEALED.search(words) or not SEALED.search(words)):
+        return "Factory seal unclear"
+    if condition == "Complete used" and (
+        "complete" not in words.split() or "missing" in words or re.search(r"\b[1-9]?\d\s*%", title)
+    ):
+        return "Completeness unclear"
+    return ""
+
+
+COMPLAINTS = {
+    "Authenticity": r"fake|counterfeit|knock.?off|not genuine|replica",
+    "Contents": r"missing|re.?sealed|empty box",
+    "Condition": r"damaged|crushed|not as described|misleading",
+    "Delivery": r"never (?:received|arrived|shipped)|didn.t arrive|cancel(?:ed|led)",
+}
+
+
+def complaints(entries):
+    labels = []
+    for name, pattern in COMPLAINTS.items():
+        count = sum(
+            1
+            for e in entries
+            if e.get("commentType") in {"NEGATIVE", "NEUTRAL"}
+            and re.search(
+                pattern, (e.get("feedbackComment") or {}).get("commentText") or "", re.IGNORECASE
+            )
+        )
+        if count >= 2 or (name == "Authenticity" and count):
+            labels.append(f"{name} complaints ({count})")
+    return labels
+
+
+GRADES = ["Exceptional", "Great deal", "Good deal", "Limited history", "Normal market price"]
+
+
+class Result(Model):
+    grade: str
+    reasons: list[str] = []
+    saved: D | None = None
+    discount: D | None = None
+    market_discount: D | None = None
+    points: dict[str, int | None] = {}
+
+    @property
+    def score(self):
+        return sum(value or 0 for value in self.points.values())
+
+    @property
+    def confidence(self):
+        available = sum(value is not None for value in self.points.values())
+        if self.reasons or available < 4:
+            return "Low"
+        return "High" if available == 6 else "Medium"
+
+    @property
+    def qualifies(self):
+        return self.grade in GRADES[:4]
+
+
+SCORE_WEIGHTS = {
+    "Retail discount": 30,
+    "Sold market": 25,
+    "Seller": 15,
+    "Prior low": 15,
+    "Shipping and fees": 10,
+    "Theme value per piece": 5,
+}
+
+
+def deal_points(item, offer, cfg, benchmark, prior_low, theme_rate):
+    price = offer.total if offer.total is not None else offer.price
+    fractions = dict.fromkeys(SCORE_WEIGHTS)
+    # Full credit at 50% below MSRP and 30% below a reliable sold median.
+    fractions["Retail discount"] = 2 * (1 - price / item.msrp)
+    if benchmark and benchmark.count >= 10:
+        fractions["Sold market"] = (1 - price / benchmark.median) / D(".30")
+    if offer.seller and offer.positive is not None and offer.feedback is not None:
+        rating = max(D(0), (offer.positive - 95) / 5)
+        fractions["Seller"] = rating * min(D(1), D(offer.feedback) / cfg.feedback)
+    if prior_low:
+        fractions["Prior low"] = 1 - (price / prior_low - 1) * 4
+    if offer.total is not None:
+        fractions["Shipping and fees"] = 1 - (offer.total / offer.price - 1) * 5
+    if theme_rate:
+        fractions["Theme value per piece"] = 2 * (1 - price / item.pieces / theme_rate)
+    points = {}
+    for label, fraction in fractions.items():
+        points[label] = (
+            None if fraction is None else round(SCORE_WEIGHTS[label] * max(0, min(1, fraction)))
+        )
+    return points
+
+
+def evaluate(item, o, cfg, benchmark=None, prior_low=None, theme_rate=None):
+    points = deal_points(item, o, cfg, benchmark, prior_low, theme_rate)
+    reasons = list(o.concerns)
+    issue = issues(item, o.title, o.condition)
+    if issue:
+        reasons.append(issue)
+    if not item.verified:
+        reasons.append("Verify original MSRP")
+    if not o.active or not o.fixed:
+        reasons.append("Unavailable or auction")
+    if not o.domestic:
+        reasons.append("US seller or delivery unconfirmed")
+    if o.condition == "Unknown" or (o.condition == "Complete used" and not cfg.used):
+        reasons.append("Condition outside preferences")
+    if o.protected is False:
+        reasons.append("Buyer protection unavailable")
+    if (
+        not o.seller
+        or o.feedback is None
+        or o.feedback < cfg.feedback
+        or o.positive is None
+        or o.positive < cfg.positive
+    ):
+        reasons.append("Seller feedback missing or below minimum")
+    if o.total is None:
+        return Result(grade="Review", reasons=reasons + ["Shipping or fees unknown"], points=points)
+    saved = item.msrp - o.total
+    discount = 100 * saved / item.msrp
+    market = None
+    if benchmark and benchmark.count >= 10:
+        market = 100 * (benchmark.median - o.total) / benchmark.median
+    if discount >= 70:
+        reasons.append("Unusually low price")
+    if reasons:
+        grade = "Review"
+    elif o.total > cfg.ceiling(item.msrp):
+        grade = "Below threshold"
+    elif market is None:
+        grade = "Limited history"
+    elif market <= 0:
+        grade = "Normal market price"
+    elif market >= 15 and discount >= 35:
+        grade = "Exceptional"
+    elif market >= 10:
+        grade = "Great deal"
+    else:
+        grade = "Good deal"
+    return Result(
+        grade=grade,
+        reasons=reasons,
+        saved=saved,
+        discount=discount,
+        market_discount=market,
+        points=points,
+    )
+
+
+def cents(n):
+    return D(str(n)).quantize(CENT, rounding=ROUND_HALF_UP)

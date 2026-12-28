@@ -1,0 +1,6 @@
+streamlit>=1.48,<2
+httpx>=0.28,<1
+pydantic>=2.12,<3
+plotly>=6,<7
+python-dotenv>=1,<2
+authlib>=1.6,<2
