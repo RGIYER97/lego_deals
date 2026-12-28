@@ -1,6 +1,6 @@
 # LEGO Deal Finder
 
-A local dashboard for comparing complete LEGO sets against US launch prices. Prices include quoted shipping and mandatory buyer fees before sales tax. You buy directly on the marketplace.
+A local dashboard for comparing LEGO sets against US launch prices. Delivered totals include quoted shipping and mandatory buyer fees before sales tax. Reported prices need a checkout check. You buy directly on the marketplace.
 
 ## Start on this Mac
 
@@ -10,25 +10,63 @@ Double-click **Open LEGO Deal Finder.command**. If the dashboard is already runn
 2. In **Settings**, save a five-digit US ZIP. The live eBay adapter sends this ZIP to eBay for destination pricing.
 3. **Browse sets** starts with eight sourced examples. Pick a set, open a marketplace search and optionally save a target. The expanded comparison menu links to retailer, auction, local and Mercari searches. You can save eBay searches directly on eBay.
 4. **Check a listing** works without API keys. Enter the listing title, URL, seller details and checkout quote yourself. Use zero for confirmed free shipping or no fees. Blank amounts trigger review. Verify the condition and recent buyer comments. For auctions, use your target less shipping and fees as a bid ceiling. Active bids stay outside the ranked results.
-5. **Refresh listings** checks configured sources. The sidebar reports each source's last run. **Deals** ranks qualifying listings and offers a review queue, filters and sorting by score or delivered cost.
+5. **Refresh listings** checks configured sources. Open **Source status** in the sidebar to see each source’s last run. **Deals** ranks qualifying listings and offers a review queue, filters and sorting by score or delivered cost.
 6. **Compare stores** combines recent listings with checkout quotes you enter for Amazon, Walmart, Target and LEGO. Use **Refresh this set** to check a set outside the scheduled rotation. Enter shipping and fees separately, including zero when confirmed free. Blank charges leave the delivered total unknown. Save a new quote to replace that retailer's previous price for the set. **eBay sold prices** opens a completed-sales search with the set number and condition keywords.
 7. **Price history** shows lows, averages and first-to-latest changes over 30, 90 and 180 days. Each check contributes its lowest observed asking price for the selected set and condition. Item and delivered prices have separate charts. Trends require at least two observations. The app builds history locally from refreshes and saved quotes.
 
-### Catalog
+### Finding deals
 
-Use **Explore discounts** to find sets below US retail without a watchlist. Filter by theme, budget, discount and piece count, then open **More filters** for age, year, condition, store, savings and verification. The cheapest matching quote for each set appears first in order of percentage savings. Item prices exclude shipping and fees. Choose **Delivered total** to require a complete quote or **Verified launch MSRP only** to use confirmed original prices. Use **Check more matching sets** to price another batch from the filtered catalog.
+**Deals → Top picks** shows all matching sets in one continuous grid. Photos load as you scroll. The price includes every known shipping charge and mandatory fee before tax. The card flags missing charges. Use **Delivered only** to require both. A retail price marked **Retail** still needs launch-price verification. Only **Best deals** requires the full set of qualifying checks.
+
+- Search by name, number or theme. Combine **30%+ off** and **201+ pieces** to use the size and discount cutoffs from alerts. **My thresholds** applies both your percentage and dollar minimums. Use **Filters** for specific stores, themes, seller minimums and verified launch prices.
+- **Recommended** prioritizes qualifying offers, then the size and discount cutoffs above, then your savings thresholds, then larger percentage and dollar savings. **Lowest price** picks the lowest known cost per set. Each sort and filter applies before grouping. Top picks excludes discounts of 70% or more, known buyer protection exclusions, flagged complaint patterns and known ratings below your minimums. Missing ratings can appear unless you select **Seller meets my minimums**. Use **Review queue** for flagged offers.
+- **Compare** or **Details** shows one matching offer per store. Choose a store for its seller checks, charges and prior 30-day low when available. The low uses local observations for the same set and condition across stores, comparing item prices and delivered totals separately. Choose **Verify this listing** to enter confirmed details.
+- The bookmark saves the set to **Watchlist**, where you can adjust alert targets. **Filters → Show set photos** controls catalog photos loaded by set number from Brickset. Check the seller’s own listing for condition.
+
+### Price history, hidden sets and exports
+
+- Select **Filters → At tracked low** to find prices that match or beat the lowest price observed on this Mac over the last 30 days. The badge requires at least two separate calendar dates of observations. It shows how many dates were tracked. Item prices and delivered totals have separate histories for each condition. Item lows exclude separately quoted charges and can change at checkout.
+- Open **Compare** or **Details** and expand the price history to see the lowest recorded price by date across stores. The chart only includes dates with observations. You can save the tracked-low filter with your other search settings.
+- Use the crossed-out eye on a card to hide the set for seven days, until you restore it, or until a comparable price drops. The last option uses the lowest known cost for the same set, condition and shipping and fee coverage across all eligible picks, including stores outside your filters. The next time you view Deals, a strictly lower comparable offer brings the set back. Open **Hidden** to restore a set anytime. Hiding affects Top picks and saved search results. Your watchlist, alerts, history and other listing views stay intact.
+- **CSV** downloads one row per visible set in display order, including the current visit filter. Blank charges mean unknown and zero means a quoted zero. The file includes the store, price comparison, verification status, seller information and listing link. Check times are in UTC.
+
+### Store comparisons and saved searches
+
+- **Saved searches** saves a named copy of your Top picks filters and sort order locally. Select the name to apply it again. Counts show current matches, new sets or stores, and price drops. The visit tabs apply separately. Select **Replace an existing search with this name** to update a search. Removing a search keeps your watchlist and price history.
+- **Biggest store gap** ranks picks by the dollar difference from the cheapest comparable offer at another store. Comparisons use all eligible discounted offers for that set, including stores outside your filters. The condition and available shipping and fee information must match. The same store appearing in several feeds counts once. Gaps based on incomplete charges can change at checkout.
+- **Filters → Minimum savings vs. other stores ($)** accepts zero to include ties or a positive number to require a price advantage. Leave it empty to include sets with no comparison. **Compare** keeps competing offers visible when only the gap filter would exclude them.
+- **Compare → Checkout calculator** estimates the pre-tax total, savings, and margin against your configured price ceiling. Enter the combined cost of missing charges only. Use zero when nothing else is due. The estimate stays separate from stored quotes, historical prices, scores and alerts.
+- Open **Watch this set or edit price targets** in the comparison window to save item or delivered price targets. Existing alert thresholds still apply.
+
+### Changes since your last visit
+
+Open **Deals → Top picks** and select **New since last visit** for sets that joined the discounted picks or gained a store since the previous visit. **Price drops** shows sets with a lower price at the same store for the same condition and known charges. Repeated feed checks and duplicate reports at the same price do not count. A set can appear in both filters. The changed store appears on the card, and **Compare** shows the other stores too.
+
+This is a single-user local dashboard. Opening Top picks in a fresh browser session, including a page reload, starts a visit. The first visit saves a starting point. Each subsequent visit compares with the previous one. The comparison stays fixed while you search, sort, navigate or use **Refresh listings**. The scheduled scanner and demo do not advance it. **Mark all seen** resets the comparison to all current picks, including those hidden by filters.
+
+### Exploring discounts
+
+Use **Explore discounts** to search below US retail without a watchlist. Filter by theme, budget, discount and piece count. Under **More filters**, set **Store** to eBay, Walmart, Target or another merchant. **Price source** filters by the site that reported the offer. Use **Verified launch MSRP only** for confirmed original prices. Filters apply before the app selects the cheapest match for each set. Use **Compare stores** to see competing offers or **Check more matching sets** to price another batch.
+
+Leave **Unconfirmed new** selected to include price reports. The app matches these by set number and displays the catalog name. Verify the set, condition, seller, availability and final price at the linked site. Some reports include shipping. They can trigger a labeled price alert but cannot satisfy a delivered target, qualify for **Best deals** or appear under **Delivered total**.
+
+Select **Within my discount thresholds before unknown charges** to keep offers whose known costs fit the configured percentage and dollar savings. **Room for fees** shows how much extra shipping and fees can cost in total before the listing exceeds the price ceiling. A negative number means the advertised price already exceeds it. The calculation uses the displayed US retail price, which may still need verification.
+
+Choose **Inspect a match → Verify this listing** to bring the set, store, seller and reported price into the checker. Open the linked report and enter the actual marketplace URL, title, feedback and checkout terms. **Confirm original US MSRP** accepts a dated launch price reference without a subscription. Brick Owl feedback counts show volume only. The app skips out-of-stock lots and US dollar minimum orders or minimum average lot values above the single-set price.
+
+### Catalog
 
 Under **Browse sets**, choose **Add … releases** to save the current calendar year and nine previous years as your expanded catalog. The app uses your Brickset key and caches complete annual downloads for seven days. A retry reuses those downloads. You can also import a single year and optional theme under **Add or update sets**.
 
 Filter by theme, year, piece count or builder age. Builder age includes sets with a known recommended minimum at or below that age. Sort by release year, theme, pieces, recommended age, retail price, name or number. Unknown ages appear last when sorting by age.
 
-The [Brickset API](https://brickset.com/article/52664/api-version-3-documentation) import requires a US retail price, piece count and supported numeric set ID. Existing entries retain their prices and gain missing ages where available. Imported prices require a launch MSRP check before ranking. Confirm by saving a verified CSV row or enabling BrickEconomy enrichment.
+The [Brickset API](https://brickset.com/article/52664/api-version-3-documentation) import requires a US retail price, piece count and supported numeric set ID. Existing entries retain their prices and gain missing ages where available. Imported prices require a launch MSRP check before ranking. Confirm with a dated price source in **Check a listing**, save a verified CSV row or enable optional paid BrickEconomy enrichment.
 
 Use **Browse sets → Add or update sets** to paste CSV using the catalog.csv header. The min_age column is optional. Use the original US price and a reference URL. Numeric IDs represent the first variant. Use a suffix such as -2 for other variants.
 
 ### Automatic sources
 
-Copy .env.example to .env in this directory and fill only the keys you have. Restart Streamlit after changing keys. Local settings, quotes, history and watchlists are stored in data/deals.sqlite. Keep .env and data private. Use the sources subject to their access and retention terms.
+If .env is missing, copy .env.example to .env in this directory and fill only the keys you have. Restart Streamlit after changing keys. Local settings, quotes, history and watchlists are stored in data/deals.sqlite. Keep .env and data private. Use the sources subject to their access and retention terms.
 
 | Source | Access and role |
 |---|---|
@@ -38,6 +76,17 @@ Copy .env.example to .env in this directory and fill only the keys you have. Res
 | [BrickEconomy](https://www.brickeconomy.com/api-reference.aspx) | Optional API access for launch MSRP confirmation, retirement status and current new-value estimates. Existing verified launch prices take precedence. |
 | [Brickset](https://brickset.com/article/52666) | Personal API key for catalog imports. |
 | [Amazon via Brickset](https://brickset.com/feed/amazon/us) | With Brickset configured, refresh checks US Bargain Watch discounts published in the past 24 hours. The latest report per matching set appears as a provisional new-set price. Verify the offer and condition on Amazon. Repeat checks of the same publication count once. |
+| [LEGO US Sale](https://www.lego.com/en-us/categories/sales-and-deals) | Checks in-stock US dollar offers on the public sale page. The product link and SKU must match the catalog set. |
+| [BrickDeals.us](https://www.brickdeals.us/) | Checks Amazon, Target, Walmart, Macy's, Scheels, Fleet Farm and HobbyTown separately. Target, Macy's and Scheels use the site's Mavely referral links. Check availability and delivery for your ZIP. |
+| [BrickFact](https://brickfact.com/retailer/walmart-com-55) | Public US pages for Walmart, Best Buy, LEGO and [eBay](https://brickfact.com/retailer/ebay-93). Featured prices link to the comparison page. Seller feedback and delivery still need confirmation. |
+| [BrickDiscounts](https://brickdiscounts.com/) | Public eBay and LEGO offers on the first two pages, checked within 24 hours. Works independently of eBay production access. |
+| [Slickdeals](https://slickdeals.net/newsearch.php?q=lego&searcharea=deals&searchin=first&rss=1) | Public LEGO feed. Community reports can surface stores such as Target and Mercari when a post identifies them. There is no direct inventory scan for those stores. |
+| [BrickPicker](https://brickpicker.com/developers/api) | Optional `BRICKPICKER_KEY` with retail API access. Checks in-stock Walmart prices for up to ten watched sets per run or one set via **Refresh this set**. |
+| [r/legodeal](https://www.reddit.com/r/legodeal/new/) | Automatic checks require authorized Reddit API access. Set `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` and `REDDIT_USERNAME` for the read-only feed. Without those, use **Explore discounts → Import an r/legodeal post** to save a title and full post URL locally. |
+
+These public retailer pages need no keys. In **Explore discounts → More filters**, select a price source and a store to see its matches. BrickDeals.us prices expire 24 hours after the store page’s published update. LEGO and BrickFact timestamps record when the app read the page. A sale can have started earlier and the price may change at checkout. Reported prices can trigger item-price alerts but cannot satisfy a delivered target or qualify for **Best Deals** without verification.
+
+Community feeds check posts from the past 24 hours for one catalog number and one US dollar price below retail. They skip ambiguous, expired and conditional offers when identified. Public pages and feeds can change format or go offline. A failed report source may leave its recent prices visible until they expire, but the failed check cannot trigger alerts from them.
 
 The search checks up to 100 recent eBay results plus the first 100 price-sorted results for each of up to 25 watched and 10 rotating sets. It checks details on up to ten candidates per query. Brick Owl and BrickLink check watched sets plus up to 40 rotating sets. BrickEconomy updates up to 15 per run with a 90-record daily budget. These are sampled searches. Service-specific quotas and approvals apply. A failure in one source is shown in the sidebar. Failed live marketplace refreshes clear that source's current quotes. Unconfigured sources never make requests.
 
@@ -48,8 +97,8 @@ The search checks up to 100 recent eBay results plus the first 100 price-sorted 
 - Default to factory-sealed listings from US sellers with 99% positive feedback and a score of 100+. The optional complete-used mode relies on seller claims. Review photographs, listing variations, missing pieces, feedback scale and buyer protection before purchasing.
 - Exact number, name and LEGO brand evidence are required. Missing quotes, extreme discounts of 70% or more, suspicious title text, known protection exclusions and weak seller ratings go to review. A counterfeit complaint or repeated complaints in a category trigger review. Buyer comments are checked using keywords. Raw comment text is not stored.
 - eBay uses the lowest quoted non-pickup shipping option and any additional fees reported. An absent additional-fees list is treated as no separately reported fee on domestic eBay purchases. Verify actual fees and delivery at checkout. Other live sources without a ZIP quote require manual checking.
-- Ten or more comparable sales are needed to rank against the item-only median. Comparing delivered costs against that median is conservative. An exceptional deal saves 35% against MSRP and 15% against the median. Great saves 10% against the median. Good beats the median. Limited history qualifies on MSRP alone. Older than seven days invalidates the benchmark.
-- Manual checks expire in 24 hours and automated quotes in five. The chart retains up to 180 days of observed matching prices, pruned during refresh. Conditions have separate histories.
+- Ten or more comparable sales are needed to rank against the item-only median. Comparing delivered costs against that median is conservative. An exceptional deal saves 35% against MSRP and 15% against the median. Great saves 10% against the median. Good beats the median. Limited history qualifies on MSRP alone. BrickLink benchmarks expire after six hours.
+- Manual checks, comparison prices and feed reports expire in 24 hours. Direct marketplace quotes expire in five hours. The chart retains up to 180 days of observed matching prices, pruned during refresh. Conditions have separate histories.
 - **Alerts** checks live offers for sets with at least 201 pieces priced at least 30% below US retail. The comparison uses the delivered total when available and labels item-only prices when shipping or fees are unknown. Imported retail references awaiting launch verification are marked in the alert. Watchlist targets narrow this rule. A match can trigger again after a further 5% drop or a price above the threshold followed by a new match. Catalog alerts also flag a lower offer from a different seller. Manual quotes and demo examples never issue alerts.
 
 ## Setup on another Mac

@@ -13,10 +13,28 @@ import httpx
 
 from deals import Benchmark, D, Offer, Set, cents, complaints, issues
 
+BRICKDEALS_STORES = {
+    "amazon": "Amazon",
+    "target": "Target",
+    "walmart": "Walmart",
+    "macys": "Macy's",
+    "scheels": "Scheels",
+    "fleetfarm": "Fleet Farm",
+    "hobbytown": "HobbyTown",
+}
+
 KEYS = {
+    "LEGO US Sale": [],
+    "BrickFact eBay": [],
+    **{f"BrickDeals.us · {market}": [] for market in BRICKDEALS_STORES.values()},
     "eBay": ["EBAY_CLIENT_ID", "EBAY_CLIENT_SECRET"],
     "Brick Owl": ["BRICKOWL_KEY"],
     "Brickset": ["BRICKSET_KEY"],
+    "BrickPicker": ["BRICKPICKER_KEY"],
+    "r/legodeal": ["REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET", "REDDIT_USERNAME"],
+    "BrickFact": [],
+    "BrickDiscounts": [],
+    "Slickdeals": [],
     "BrickEconomy": ["BRICKECONOMY_KEY"],
     "BrickLink": [
         "BRICKLINK_CONSUMER_KEY",
@@ -255,7 +273,12 @@ def owl(client, item):
         url = row.get("url") or ""
         if not re.fullmatch(r"https://[a-zA-Z0-9-]+\.brickowl\.com/\S+", url):
             url = "https://www.brickowl.com/boid/" + code
-        # Country-level availability cannot confirm shipping to the buyer's ZIP.
+        # One set must meet both the checkout minimum and the average lot minimum.
+        minima = [D(str(row.get(field) or 0)) for field in ("minimum_order", "minimum_lot_average")]
+        if int(row.get("qty", 1)) < 1 or (currency == "USD" and max(minima) > D(str(value))):
+            continue
+        count = str(row.get("feedback_count", ""))
+        # Feedback volume cannot establish a positive rating or a delivery quote.
         result.append(
             Offer(
                 id=str(lot),
@@ -265,6 +288,7 @@ def owl(client, item):
                 condition="Sealed",
                 seller=str(row.get("store_name") or row.get("store_id") or ""),
                 url=url,
+                feedback_count=int(count) if count.isdecimal() else None,
                 concerns=["Confirm lot, seller and checkout quote on Brick Owl"],
             )
         )

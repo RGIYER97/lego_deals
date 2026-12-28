@@ -9,7 +9,23 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Money = Annotated[Decimal, Field(ge=0, max_digits=11, decimal_places=2)]
 Number = Annotated[str, Field(pattern=r"^\d{3,7}(-[1-9]\d?)?$")]
-Condition = Literal["Sealed", "Complete used", "Unknown"]
+Market = Literal[
+    "eBay",
+    "Brick Owl",
+    "BrickLink",
+    "Amazon",
+    "Target",
+    "Walmart",
+    "LEGO",
+    "Best Buy",
+    "Macy's",
+    "Scheels",
+    "Fleet Farm",
+    "HobbyTown",
+    "Mercari",
+    "Other",
+]
+Condition = Literal["Sealed", "Unconfirmed new", "Complete used", "Unknown"]
 D = Decimal
 CENT = D(".01")
 
@@ -67,6 +83,10 @@ class Settings(Model):
     themes: list[str] = []
     used: bool = False
 
+    def allowance(self, msrp, price):
+        """Maximum combined shipping and fees for the configured discount."""
+        return self.ceiling(msrp) - price
+
     def tier(self, msrp):
         return next(t for (low, _, _), t in zip(BANDS, self.tiers) if msrp >= low)
 
@@ -79,9 +99,7 @@ class Settings(Model):
 
 class Offer(Model):
     id: str = Field(min_length=1)
-    market: Literal[
-        "eBay", "Brick Owl", "BrickLink", "Amazon", "Target", "Walmart", "LEGO", "Other"
-    ]
+    market: Market
     title: str = Field(min_length=1)
     url: str = ""
     price: Money = Field(gt=0)
@@ -91,6 +109,7 @@ class Offer(Model):
     seller: str = ""
     positive: D | None = Field(default=None, ge=0, le=100)
     feedback: int | None = Field(default=None, ge=0)
+    feedback_count: int | None = Field(default=None, ge=0)
     domestic: bool = False
     fixed: bool = True
     protected: bool | None = None
@@ -143,10 +162,10 @@ def clean(v):
 
 def issues(item, title, condition):
     words = clean(title)
-    # An official name such as "Clone Scout Walker" can contain a screening keyword.
+    # Reports use the canonical catalog title, which can include "Custom" or "Clone".
     screened = (
         words.replace(clean(item.name), "set name", 1)
-        if "clone" in clean(item.name).split()
+        if condition == "Unconfirmed new" or "clone" in clean(item.name).split()
         else words
     )
     if EXCLUDE.search(screened) or "w/o minifig" in title.lower():

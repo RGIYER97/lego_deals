@@ -7,18 +7,21 @@ import sys
 from contextlib import closing
 from datetime import datetime
 from decimal import Decimal as D
+from html import escape
 from io import StringIO
 from time import time
+from typing import get_args
 
 import httpx
 import plotly.graph_objects as go
 import streamlit as st
 from pydantic import ValidationError
 
+import finder
 import schedule
 import sources
 import tracker as t
-from deals import BANDS, SCORE_WEIGHTS, Offer, Set, Settings, Tier, complaints
+from deals import BANDS, SCORE_WEIGHTS, Market, Offer, Set, Settings, Tier, complaints
 from sample import preview
 
 st.set_page_config(page_title="LEGO Deal Finder", page_icon="🧱", layout="wide")
@@ -26,11 +29,38 @@ st.markdown(
     """<style>
 .block-container{max-width:1370px;padding-top:3.6rem}
 h1,h2,h3{letter-spacing:-.035em}
-[data-testid="stMetric"]{background:#113348;color:#fff;padding:16px 20px;border-radius:14px;border-bottom:4px solid #efbd4b}
+[data-testid="stMetric"]{background:#113348;color:#fff;padding:10px 14px;border-radius:12px;border-bottom:4px solid #efbd4b}
 [data-testid="stMetricLabel"] p{color:#c7e3df}
-[data-testid="stMetricValue"], [data-testid="stMetricValue"] *{color:#ffffff!important;font-size:1.85rem;font-weight:600}
+[data-testid="stMetricValue"], [data-testid="stMetricValue"] *{color:#ffffff!important;font-size:1.55rem;font-weight:600}
 [data-testid="stVerticalBlockBorderWrapper"]{background:white}
 [data-testid="stSidebar"]{background:#edf2f0}
+[data-testid="stMainBlockContainer"]{padding-top:2.5rem}
+[class*="st-key-setcard_"]{background:white;box-shadow:0 2px 5px #122e4010;border-color:#dde3e2}
+[class*="st-key-setcard_"] :is(button,a[role="button"]){padding-inline:0.45rem}
+.pick{line-height:1.35}
+.pick-art{display:flex;justify-content:center;position:relative;min-height:1.6rem;margin-bottom:12px}
+.pick-art img{width:100%;height:148px;object-fit:contain;padding:8px 10px}
+.pick-off{position:absolute;left:0;top:0;color:#fff;background:#006354;padding:4px 10px;font-size:.86rem;font-weight:700;border-radius:7px}
+.pick-change{position:absolute;right:0;top:0;background:#ffdc86;color:#483000;font-weight:700;font-size:.83rem;border-radius:7px;padding:4px 9px}
+.pick-meta{color:#586e78;font-weight:600;font-size:.76rem;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.pick-name{font-size:1.13rem;line-height:1.22;font-weight:700;letter-spacing:-.02em;margin:5px 0 7px;height:2.48em;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.pick-line{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap}
+.pick strong{color:#10293A;font-size:1.48rem;letter-spacing:-.04em}
+.pick-save,.pick-good{font-weight:650;color:#006354}
+.pick-details{color:#516674;font-size:.81rem;margin-top:4px}
+.pick-details b{color:#10293A}
+.pick-check{color:#854816}
+@media (max-width:1380px) {
+ [data-testid="stMainBlockContainer"]{padding-inline:1.25rem}
+}
+@media (max-width:1200px) {
+ [class*="st-key-setcard_"] :is(button,a[role="button"]){padding-inline:0.24rem}
+ [class*="st-key-setcard_"] :is(button,a) p{font-size:.8rem}
+
+ [data-testid="stMainBlockContainer"]{padding-inline:1rem}
+ .pick-art img{height:135px}
+}
+
 </style>""",
     unsafe_allow_html=True,
 )
@@ -91,7 +121,14 @@ def comparison_links(item):
         st.markdown(" · ".join(f"[{k}]({v})" for k, v in links.items()))
 
 
-def show_result(item, o, r, b, origin, seen):
+def shipping_note(item, price, cfg):
+    remaining = cfg.allowance(item.msrp, price)
+    if remaining < 0:
+        return f"{money(-remaining)} above your price ceiling before added charges"
+    return f"Up to {money(remaining)} in added shipping and fees fits your discount settings"
+
+
+def show_result(item, o, r, b, origin, seen, cfg):
     prefix = t.key_for(o, origin)
     with st.container(border=True):
         l, m, right = st.columns([3, 1.5, 1.5])
@@ -102,7 +139,10 @@ def show_result(item, o, r, b, origin, seen):
                 f"{item.theme.upper()}   /   {item.number}   ·   {o.market}   ·   {condition}"
             )
             st.subheader(item.name)
-            st.text("Advertised by Brickset Bargain Watch" if feed_price else o.title)
+            if o.condition == "Unconfirmed new":
+                st.text(f"Reported by {t.price_source(o, origin)}")
+            else:
+                st.text("Advertised by Brickset Bargain Watch" if feed_price else o.title)
             a, bcol = st.columns(2)
             a.button(
                 "Compare stores",
@@ -115,9 +155,9 @@ def show_result(item, o, r, b, origin, seen):
             )
         with m:
             if o.total is None:
-                st.caption("Item price")
+                st.caption("Reported price" if o.condition == "Unconfirmed new" else "Item price")
                 st.subheader(money(o.price))
-                st.caption("Confirm shipping and fees at checkout")
+                st.caption(shipping_note(item, o.price, cfg))
             else:
                 st.caption("Delivered · pre-tax")
                 st.subheader(money(o.total))
@@ -134,7 +174,11 @@ def show_result(item, o, r, b, origin, seen):
             st.caption(f"{basis} {money(item.msrp)}{savings}")
             if o.url:
                 st.link_button(
-                    "View listing ↗" if o.market != "Brick Owl" else "View Brick Owl ↗",
+                    "Search Walmart ↗"
+                    if origin == "BrickPicker"
+                    else "Check price ↗"
+                    if o.condition == "Unconfirmed new"
+                    else "View listing ↗",
                     o.url,
                     key=prefix + "link",
                     type="primary",
@@ -142,13 +186,18 @@ def show_result(item, o, r, b, origin, seen):
         if r.reasons:
             st.warning(" • ".join(r.reasons))
         rating = f"{o.positive}% positive" if o.positive is not None else "Rating unknown"
+        volume = (
+            f"{o.feedback_count:,} feedback entries"
+            if o.feedback_count is not None
+            else f"feedback score {o.feedback if o.feedback is not None else 'unknown'}"
+        )
         review_label = (
             "User assessment"
             if origin == "Manual"
             else f"{o.comments_checked if o.comments_checked is not None else 'No'} reviews checked"
         )
         st.caption(
-            f"{origin} · {t.when(seen)}   |   {o.seller or 'Seller unknown'} · {rating} · feedback score {o.feedback if o.feedback is not None else 'unknown'}   |   {review_label}"
+            f"{origin} · {t.when(seen)}   |   {o.seller or 'Seller unknown'} · {rating} · {volume}   |   {review_label}"
         )
         with st.expander("Deal score, price comparison and seller checks"):
             st.write(
@@ -195,15 +244,577 @@ def show_result(item, o, r, b, origin, seen):
             search_links(item, prefix, o.condition)
 
 
-def dashboard(items, cfg, entries, watched, demo):
-    good = [e for e in entries if e[2].qualifies]
-    c = st.columns(3)
-    c[0].metric("Sets in catalog", len(items))
-    c[1].metric("Qualifying listings", len(good))
+def checkout_calculator(pick, cfg):
+    with st.expander("Checkout calculator"):
+        st.caption(
+            "Enter only charges missing from the displayed cost. Enter zero if none apply. Estimates stay here and never change the listing or its score."
+        )
+        extra = st.number_input(
+            "Additional shipping and fees ($)",
+            min_value=0.0,
+            value=None,
+            step=0.01,
+            key=f"checkout_{pick.item.number}_{pick.offer.market}_{pick.price}_{pick.seen}",
+        )
+        try:
+            total = finder.checkout_total(pick, extra)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        if total is None:
+            return
+        savings = pick.item.msrp - total
+        remaining = cfg.allowance(pick.item.msrp, total)
+        st.text(
+            f"Estimated total before tax {money(total)} · {money(abs(savings))} {'below' if savings >= 0 else 'above'} retail ({abs(savings) * 100 / pick.item.msrp:.1f}%)"
+        )
+        if remaining >= 0:
+            st.success(f"Meets both savings thresholds with {money(remaining)} to spare.")
+        else:
+            st.warning(f"Exceeds your price ceiling by {money(-remaining)}.")
+        if pick.other_price is not None:
+            gap = pick.other_price - total
+            st.text(
+                f"{money(abs(gap))} {'below' if gap >= 0 else 'above'} the known cost at {pick.other_store}. That store may also add charges."
+            )
+
+
+def comparison_note(m):
+    if m.gap is None:
+        return "No comparable store price"
+    if m.gap == 0:
+        return f"Same price at {m.other_store}"
+    if m.gap < 0:
+        return f"{money(-m.gap)} less at {m.other_store}"
+    return f"{money(m.gap)} below {m.other_store}"
+
+
+def price_timeline(pick):
+    if not pick.daily_lows:
+        return
+    basis = "Delivered" if pick.offer.total is not None else "Item"
+    days = len(pick.daily_lows)
+    dates, prices = zip(*pick.daily_lows)
+    with st.expander(f"{basis} price history · {days} tracked {'day' if days == 1 else 'days'}"):
+        st.caption(
+            f"Lowest {basis.lower()} price per recorded date across stores over the last 30 days · {pick.offer.condition}."
+        )
+        if days < 2:
+            st.caption("At least two dates are needed to identify a tracked low.")
+        else:
+            chart = go.Figure(
+                go.Scatter(
+                    x=dates,
+                    y=[float(price) for price in prices],
+                    mode="lines+markers",
+                    line_color="#006354",
+                    hovertemplate="%{x} · $%{y:.2f}<extra></extra>",
+                )
+            )
+            chart.update_layout(
+                height=185,
+                yaxis_tickprefix="$",
+                xaxis_type="category",
+                margin={"l": 12, "r": 12, "t": 10, "b": 12},
+            )
+            st.plotly_chart(
+                chart, width="stretch", key=f"trend_{pick.item.number}_{pick.offer.market}"
+            )
+        st.text(
+            f"Low {money(min(prices))} · High {money(max(prices))} · Latest {money(prices[-1])}"
+        )
+        if pick.offer.total is None:
+            st.caption("Item history excludes separately quoted shipping and fees.")
+
+
+@st.dialog("Hide from Top picks")
+def hide_pick(pick, lowest):
+    n = pick.item.number
+    st.subheader(f"{n} · {pick.item.name}")
+    option = st.radio("Hide this set", finder.HIDE_OPTIONS, key="duration_" + n)
+    if option == finder.HIDE_OPTIONS[0]:
+        st.write(
+            f"Bring it back when a store beats {money(lowest)} for the same condition and the same known charges."
+        )
+        st.caption(
+            "This uses the lowest comparable cost across all picks, including stores outside your filters."
+        )
+    st.caption(
+        "This also hides the set from saved searches. Watchlist and alert settings stay unchanged."
+    )
+    if st.button("Hide set", type="primary"):
+        with closing(t.connect()) as db:
+            finder.hide_set(db, n, option, int(time()), finder.price_basis(pick), lowest)
+        st.session_state.last_hidden = n
+        st.rerun()
+
+
+def hidden_controls(slot, db, items, hidden):
+    with slot.popover(f"Hidden ({len(hidden)})", icon=":material/visibility_off:"):
+        if not hidden:
+            st.caption("Use the crossed-out eye on a card to hide a set.")
+            return
+        number = st.selectbox(
+            "Hidden set", list(hidden), format_func=lambda n: label(items, n) if n in items else n
+        )
+        mode, stamp, _, price = hidden[number]
+        if mode == finder.HIDE_OPTIONS[0]:
+            st.text(f"Hidden until a comparable offer falls below {money(D(price))}.")
+        elif mode == finder.HIDE_OPTIONS[1]:
+            st.text(f"Hidden until {t.when(stamp + 7 * t.DAY)}.")
+        else:
+            st.text("Hidden until restored.")
+        if st.button("Restore set", key="restore_hidden"):
+            finder.restore_set(db, number)
+            st.rerun()
+
+
+def finder_card(group, cfg, photos, visit):
+    m = group[0]
+    item, offer = m.item, m.offer
+    complete = offer.total is not None
+    if m.result.qualifies:
+        status = "Qualifies"
+    elif complete:
+        status = "Delivered · review"
+    elif offer.shipping is None and offer.fees is None:
+        status = "Check shipping & fees"
+    else:
+        status = "Check shipping" if offer.shipping is None else "Check fees"
+    photo = ""
+    if photos:
+        # Set.variant contains only validated digits and a hyphen. The purchase link stays separate.
+        photo = f'<img loading="lazy" referrerpolicy="no-referrer" src="https://images.brickset.com/sets/images/{item.variant}.jpg" alt="Set {item.number}">'
+    reference = "MSRP" if item.verified else "Retail"
+    condition = " · Used" if offer.condition == "Complete used" else ""
+    name = escape(item.name)
+    change = visit.change(m) if visit else ""
+    if visit and not change and any(visit.change(other) for other in group[1:]):
+        change = "Store update"
+    history_tag = ""
+    if len(m.daily_lows) >= 2:
+        basis = "Item" if offer.total is None else "Delivered"
+        low = min(price for _, price in m.daily_lows)
+        label = f"At {basis.lower()} low" if m.at_low else f"{basis} low {money(low)}"
+        style = "pick-good" if m.at_low else ""
+        history_tag = f'<span class="{style}">{label} · {len(m.daily_lows)} dates tracked</span>'
+    badge = f'<span class="pick-change">{escape(change)}</span>' if change else ""
+    st.html(f"""
+        <div class="pick">
+          <div class="pick-art">{photo}
+            <span class="pick-off">{m.percent:.1f}% off</span>{badge}
+          </div>
+          <div class="pick-meta">{escape(item.theme)} · #{item.number} · {item.pieces:,} pcs{condition}</div>
+          <div class="pick-name" title="{name}">{name}</div>
+          <div class="pick-line"><strong>{money(m.price)}</strong>
+            <span class="pick-save">Save {money(m.saved)}</span></div>
+          <div class="pick-line pick-details"><b>{escape(offer.market)}</b>
+            <span>{reference} {money(item.msrp)}</span></div>
+          <div class="pick-details" title="Best other store for this condition with the same known charges, across all current picks">{escape(comparison_note(m))}</div>
+          <div class="pick-line pick-details" style="min-height:1.1rem">{history_tag}</div>
+          <div class="pick-line pick-details"><span class="{"pick-good" if m.result.qualifies else "pick-check"}">{escape(status)}</span>
+            <span>{t.when(m.seen)}</span></div>
+        </div>""")
+
+
+@st.dialog("Compare offers", width="large")
+def inspect_pick(group, cfg, demo, history, visit):
+    item = group[0].item
+    n = item.number
+    st.subheader(f"{n} · {item.name}")
+    reference = "Verified launch MSRP" if item.verified else "Catalog retail · verify launch MSRP"
+    st.caption(f"{item.theme} · {item.pieces:,} pieces · {reference} {money(item.msrp)}")
+    rows = []
+    for m in sorted(group, key=lambda m: m.price):
+        offer = m.offer
+        rows.append(
+            {
+                "Store": offer.market,
+                **({"Since visit": visit.change(m) or "—"} if visit else {}),
+                "Known cost": float(m.price),
+                "Off": float(m.percent),
+                "Shipping": money(offer.shipping),
+                "Fees": money(offer.fees),
+                "Condition": t.advertised_condition(offer, m.origin),
+                "Positive": f"{offer.positive}%" if offer.positive is not None else "Unknown",
+                "Source": t.price_source(offer, m.origin),
+                "Checked": t.when(m.seen),
+                "Offer": offer.url or None,
+            }
+        )
+    st.dataframe(
+        rows,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Known cost": st.column_config.NumberColumn(format="$%.2f"),
+            "Off": st.column_config.NumberColumn(format="%.1f%%"),
+            "Offer": st.column_config.LinkColumn(display_text="Open"),
+        },
+    )
+    st.caption(
+        "One offer per store, sorted by known cost. Price comparison filters apply to the card. Reported prices may include shipping. Confirm unknown costs at checkout."
+    )
+    labels = [m.offer.market for m in group]
+    selected = (
+        st.selectbox("Store to inspect", labels, key="inspect_store_" + n)
+        if len(labels) > 1
+        else labels[0]
+    )
+    pick = group[labels.index(selected)]
+    offer = pick.offer
+    left, right = st.columns(2)
+    with left:
+        st.markdown(f"**{selected} · {money(pick.price)}**")
+        if offer.total is None:
+            st.write(shipping_note(item, pick.price, cfg))
+        else:
+            st.write(f"Delivered price target {money(cfg.ceiling(item.msrp))}")
+        low = history[selected]
+        if low is not None:
+            basis = "delivered" if offer.total is not None else "item"
+            st.caption(f"Previous 30-day {basis} low {money(low)} · {offer.condition}")
+    with right:
+        st.text(offer.seller or "Seller unknown")
+        feedback = (
+            f"{offer.positive}% positive"
+            if offer.positive is not None
+            else "Positive rating unknown"
+        )
+        if offer.feedback is not None:
+            feedback += f" · Feedback score {offer.feedback:,}"
+        elif offer.feedback_count is not None:
+            feedback += f" · {offer.feedback_count:,} feedback entries"
+        st.text(feedback)
+        st.caption(
+            f"{pick.result.grade} · {pick.result.score}/100 · {pick.result.confidence} confidence"
+        )
+    price_timeline(pick)
+    if offer.total is None:
+        checkout_calculator(pick, cfg)
+    if not demo:
+        # Dialog reruns can outlive the main dashboard connection.
+        with st.expander("Watch this set or edit price targets"), closing(t.connect()) as watch_db:
+            watch_editor(watch_db, n, t.watchlist(watch_db).get(n), t.item_targets(watch_db).get(n))
+    if pick.result.reasons:
+        st.warning(" · ".join(pick.result.reasons))
+    with st.container(horizontal=True):
+        if offer.url:
+            st.link_button("Open offer ↗", offer.url, type="primary")
+        if not demo and st.button("Verify this listing"):
+            start_verification(n, offer)
+            st.rerun()
+        if st.button("Full store comparison"):
+            open_comparison(n)
+            st.rerun()
+
+
+def reset_finder():
+    for key in list(st.session_state):
+        if key.startswith("find_"):
+            del st.session_state[key]
+
+
+def apply_search(filters):
+    reset_finder()
+    # Rebuild quick filters from the effective limits so numeric inputs stay editable.
+    quick = [
+        name
+        for name, active in (
+            ("30%+ off", filters.percent == t.MIN_ALERT_DISCOUNT),
+            ("201+ pieces", filters.pieces == t.MIN_ALERT_PIECES),
+            ("My thresholds", filters.thresholds),
+            ("Delivered only", filters.delivered),
+            ("Watchlist", filters.watchlist),
+        )
+        if active
+    ]
+    st.session_state.update(
+        find_query=filters.search,
+        find_sort=filters.sort,
+        find_quick=quick,
+        find_budget=float(filters.budget) if filters.budget is not None else None,
+        find_gap=float(filters.min_gap) if filters.min_gap is not None else None,
+        find_theme=list(filters.themes),
+        find_store=list(filters.stores),
+        find_off=0 if "30%+ off" in quick else filters.percent,
+        find_pieces=0 if "201+ pieces" in quick else filters.pieces,
+        find_saved=filters.savings,
+        find_verified=filters.verified,
+        find_seller=filters.trusted,
+        find_tracked_low=filters.tracked_low,
+    )
+
+
+def search_library(slot, db, filters, quotes, cfg, watched, visit):
+    with slot.popover("Saved searches", icon=":material/bookmarks:"):
+        with st.form("save_search"):
+            name = st.text_input(
+                "Name this search", max_chars=60, placeholder="Star Wars under $100"
+            )
+            replace = st.checkbox("Replace an existing search with this name")
+            if st.form_submit_button("Save current filters", type="primary"):
+                try:
+                    finder.save_search(db, name, filters, replace=replace)
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    st.success("Search saved on this Mac.")
+        searches = finder.saved_searches(db)
+        if not searches:
+            st.caption(
+                "Save your filters and sort order here. Counts update with your current listings."
+            )
+            return
+        st.caption("Select a search to apply its filters and sort order.")
+        for name, saved in searches.items():
+            matches = finder.shortlist(quotes, cfg, saved, watched)
+            summary = f"{len(matches):,} matching"
+            if visit:
+                new, drops = finder.changes_since(matches, visit, finder.ranking(cfg, saved.sort))
+                summary += f" · {len(new)} new · {len(drops)} price drops"
+            st.button(
+                name,
+                key="load_search_" + name,
+                width="stretch",
+                on_click=apply_search,
+                args=(saved,),
+            )
+            st.caption(summary)
+        with st.expander("Remove a saved search"):
+            selected = st.selectbox("Search to remove", list(searches), index=None)
+            if st.button("Remove search", disabled=selected is None):
+                finder.remove_search(db, selected)
+                st.rerun()
+
+
+def visit_filters(db, quotes, groups, visit, rank):
+    new, drops = finder.changes_since(groups, visit, rank)
+    counts = {"All": len(groups), "New since last visit": len(new), "Price drops": len(drops)}
+    tabs, action = st.columns([4, 1], vertical_alignment="center")
+    mode = tabs.segmented_control(
+        "Changes since last visit",
+        list(counts),
+        format_func=lambda option: f"{option} ({counts[option]:,})",
+        default="All",
+        label_visibility="collapsed",
+        key="find_changes",
+    )
+    if action.button(
+        "Mark all seen",
+        disabled=not new and not drops,
+        help="Clear the badges for all current picks, including sets hidden by filters.",
+        key="mark_seen",
+    ):
+        st.session_state.pick_visit = finder.start_visit(db, quotes, int(time()), mark_seen=True)
+        st.session_state.pop("find_changes", None)
+        st.rerun()
+    if mode == "New since last visit":
+        groups = new
+    elif mode == "Price drops":
+        groups = drops
+    if not groups:
+        st.info(
+            f"No matching {('price drops' if mode == 'Price drops' else 'new deals or stores')} since {t.when(visit.stamp)}. Choose All to see current deals."
+        )
+    return groups
+
+
+def show_finder(db, quotes, cfg, watched, demo, library, hidden):
+    visit = None
+    if not demo and (saved_number := st.session_state.pop("watch_saved", None)):
+        st.toast(f"Watchlist saved for set {saved_number}.")
+    if not demo and quotes:
+        if "pick_visit" not in st.session_state:
+            st.session_state.pick_visit = finder.start_visit(db, quotes, int(time()))
+        visit = st.session_state.pick_visit
+    all_quotes = quotes
+    quotes = [m for m in quotes if m.item.number not in hidden]
+    lowest = {}
+    for m in quotes:
+        key = (m.item.number, finder.price_basis(m))
+        lowest[key] = min(m.price, lowest.get(key, m.price))
+    if not demo and (number := st.session_state.pop("last_hidden", None)):
+        st.toast(f"Set {number} hidden. Use Hidden to restore it.")
+    search, budget, order = st.columns([2.2, 1, 1.35])
+    query = search.text_input("Find a set", placeholder="Name, number or theme", key="find_query")
+    price = budget.number_input(
+        "Max price ($)", min_value=0.01, value=None, placeholder="Any price", key="find_budget"
+    )
+    sort = order.selectbox(
+        "Sort by",
+        finder.SORTS,
+        key="find_sort",
+        help="Recommended puts qualifying offers first, then sets with 201+ pieces at least 30% off, then prices within your savings thresholds. Biggest store gap ranks the difference from the cheapest comparable offer at another store. Other sorts select each set’s best match for that sort.",
+    )
+    quick, more, reset = st.columns([6, 1.3, 1], vertical_alignment="center")
+    pills = quick.pills(
+        "Quick filters",
+        ["30%+ off", "201+ pieces", "My thresholds", "Delivered only", "Watchlist"],
+        selection_mode="multi",
+        label_visibility="collapsed",
+        key="find_quick",
+    )
+    reset.button(
+        "Reset",
+        icon=":material/restart_alt:",
+        on_click=reset_finder,
+        key="clear_picks",
+        type="tertiary",
+    )
+    with more.popover("Filters", icon=":material/tune:"):
+        themes = st.multiselect(
+            "Theme",
+            sorted({m.item.theme for m in quotes}.union(st.session_state.get("find_theme", []))),
+            key="find_theme",
+        )
+        stores = st.multiselect(
+            "Store",
+            sorted({m.offer.market for m in quotes}.union(st.session_state.get("find_store", []))),
+            key="find_store",
+        )
+        off = st.number_input("Minimum discount (%)", 0, 100, key="find_off")
+        savings = st.number_input("Minimum savings ($)", 0, key="find_saved")
+        pieces = st.number_input("Minimum pieces", 0, key="find_pieces")
+        gap = st.number_input(
+            "Minimum savings vs. other stores ($)",
+            0.0,
+            value=None,
+            key="find_gap",
+            help="Uses the lowest known price at another store across all picks with the same condition and charge coverage. Zero includes ties. Leave blank to include sets with only one store.",
+        )
+        tracked_low = st.checkbox(
+            "At tracked low",
+            key="find_tracked_low",
+            help="At least two recorded dates in the last 30 days. Compares the same condition across stores, separating item prices from delivered totals.",
+        )
+        verified = st.checkbox("Verified MSRP only", key="find_verified")
+        trusted = st.checkbox(
+            "Seller meets my minimums",
+            key="find_seller",
+            help=f"Requires a seller name, {cfg.positive}% positive feedback and a feedback score of at least {cfg.feedback}.",
+        )
+        photos = st.checkbox(
+            "Show set photos",
+            value=True,
+            key="finder_photos",
+            help="Loads catalog photos from Brickset by set number. Check the listing for seller photos.",
+        )
+        st.caption(
+            "My thresholds applies both savings rules to known costs. Delivered only requires both shipping and fees."
+        )
+    filters = finder.Filters(
+        search=query,
+        themes=tuple(themes),
+        stores=tuple(stores),
+        budget=D(str(price)) if price is not None else None,
+        percent=max(off, t.MIN_ALERT_DISCOUNT if "30%+ off" in pills else 0),
+        pieces=max(pieces, t.MIN_ALERT_PIECES if "201+ pieces" in pills else 0),
+        savings=savings,
+        min_gap=D(str(gap)) if gap is not None else None,
+        delivered="Delivered only" in pills,
+        thresholds="My thresholds" in pills,
+        watchlist="Watchlist" in pills,
+        verified=verified,
+        trusted=trusted,
+        tracked_low=tracked_low,
+        sort=sort,
+    )
+    if not demo:
+        search_library(library, db, filters, quotes, cfg, watched, visit)
+    groups = finder.shortlist(quotes, cfg, filters, watched)
+    if not groups:
+        if not quotes and hidden:
+            st.info("All available picks are hidden. Open Hidden to restore a set.")
+        elif filters.tracked_low:
+            st.info(
+                "No matches at a tracked low. This requires observations on two separate dates in the last 30 days."
+            )
+        elif filters.delivered:
+            st.info(
+                "No matching sets have complete delivery costs. Turn off Delivered only to review reported prices."
+            )
+        elif filters.watchlist and not watched:
+            st.info(
+                "Your watchlist is empty. Turn off Watchlist and use the bookmark button to save a set."
+            )
+        else:
+            st.info("No current discounts match. Reset the filters or refresh listings.")
+        return
+
+    if visit:
+        groups = visit_filters(db, all_quotes, groups, visit, finder.ranking(cfg, sort))
+        if not groups:
+            return
+    since = f" · Compared with {t.when(visit.stamp)}" if visit else ""
+    summary, export = st.columns([5, 1], vertical_alignment="center")
+    export.download_button(
+        "CSV",
+        finder.export_picks(groups, cfg, visit),
+        file_name="lego-deals.csv",
+        mime="text/csv",
+        icon=":material/download:",
+        help="Download the visible picks in this order. Blank charges are unknown.",
+        on_click="ignore",
+    )
+    summary.markdown(
+        f"**{len(groups):,} {'set' if len(groups) == 1 else 'sets'}**{since} · Known costs before tax. Check missing charges and launch MSRP."
+    )
+    comparisons = finder.comparison_groups(groups, quotes, cfg, filters, watched)
+    for offset in range(0, len(groups), 3):
+        for col, visible, group in zip(
+            st.columns(3), groups[offset : offset + 3], comparisons[offset : offset + 3]
+        ):
+            m = visible[0]
+            n = m.item.number
+            with col.container(border=True, key="setcard_" + n):
+                finder_card(visible, cfg, photos, visit)
+                with st.container(horizontal=True, vertical_alignment="center", gap="xxsmall"):
+                    if m.offer.url:
+                        st.link_button(
+                            "Offer ↗",
+                            m.offer.url,
+                            key="offer_" + n,
+                            type="primary",
+                            width="stretch",
+                        )
+                    if st.button(
+                        f"Compare ({len(group)})" if len(group) > 1 else "Details",
+                        key="inspect_" + n,
+                        width="stretch",
+                    ):
+                        inspect_pick(group, cfg, demo, finder.previous_lows(db, group), visit)
+                    if not demo and st.button(
+                        "", icon=":material/visibility_off:", help="Hide set", key="hide_pick_" + n
+                    ):
+                        hide_pick(m, lowest[n, finder.price_basis(m)])
+                    if not demo and st.button(
+                        "",
+                        icon=":material/bookmark:" if n in watched else ":material/bookmark_add:",
+                        disabled=n in watched,
+                        help="Saved to Watchlist" if n in watched else "Add to Watchlist",
+                        key="watch_pick_" + n,
+                    ):
+                        t.save_watch(db, n, None, None)
+                        st.rerun()
+
+
+def dashboard(db, items, cfg, entries, watched, demo):
+    now = int(time())
+    quotes = list(finder.offers(entries, now, cfg))
+    hidden = {} if demo else finder.hidden_sets(db, quotes, now)
+    visible = [m for m in quotes if m.item.number not in hidden]
+    header, *c = st.columns([1.55, 1, 1, 1.15], vertical_alignment="center")
+    header.title("Deal finder")
+    c[0].metric("Discounted picks", len({m.item.number for m in visible}))
+    c[1].metric("Qualifying listings", sum(m.result.qualifies for m in quotes))
     c[2].metric(
-        "Best delivered discount", f"{max(x[2].discount for x in good):.1f}%" if good else "—"
+        "30%+ off · 201+ pieces",
+        len({m.item.number for m in visible if finder.meets_size_and_discount(m)}),
     )
     if not entries and not demo:
+        if hidden:
+            hidden_controls(st, db, items, hidden)
         st.subheader("Start with a set")
         st.write(
             "Pick a set and check current listings. Enter your quote in Check a listing, or connect APIs in Settings. Explore demo shows a sample comparison."
@@ -246,15 +857,27 @@ def dashboard(items, cfg, entries, watched, demo):
             hide_index=True,
         )
         return
+    views, library, manager = st.columns([3, 1.25, 1])
     view = (
-        st.segmented_control(
+        views.segmented_control(
             "Results",
-            ["Best deals", "Review queue", "All listings"],
-            default="Best deals" if good else "All listings",
+            ["Top picks", "Best deals", "Review queue", "All listings"],
+            default="Top picks",
             label_visibility="collapsed",
         )
-        or "Best deals"
+        or "Top picks"
     )
+    if view == "Top picks":
+        if not demo:
+            hidden_controls(manager, db, items, hidden)
+        finder.attach_history(db, quotes, now)
+        show_finder(db, quotes, cfg, watched, demo, library, hidden)
+        return
+    if view == "Best deals" and not any(e[2].qualifies for e in entries):
+        st.info(
+            "No offers have cleared all checks. Open Top picks to compare reported prices, then verify shipping, seller feedback and launch MSRP."
+        )
+        return
     with st.expander("Filter by price, theme, condition and seller"):
         l, m, r = st.columns(3)
         with l:
@@ -265,7 +888,9 @@ def dashboard(items, cfg, entries, watched, demo):
             life = st.selectbox("Retail status", ["All", "Retired", "Current"])
         with m:
             market = st.multiselect("Marketplace", sorted({entry[1].market for entry in entries}))
-            cond = st.multiselect("Condition", ["Sealed", "Complete used", "Unknown"])
+            cond = st.multiselect(
+                "Condition", ["Sealed", "Unconfirmed new", "Complete used", "Unknown"]
+            )
             off = st.number_input("Minimum discount (%)", 0, 100, value=0)
             save = st.number_input("Minimum savings ($)", 0, value=0)
             feedback = st.number_input("Minimum feedback score", 0, value=0)
@@ -310,7 +935,7 @@ def dashboard(items, cfg, entries, watched, demo):
             or market
             and o.market not in market
             or cond
-            and o.condition not in cond
+            and t.advertised_condition(o, e[4]) not in cond
         ):
             continue
         if price is not None and (o.total is None or o.total > D(str(price))):
@@ -351,7 +976,25 @@ def dashboard(items, cfg, entries, watched, demo):
         )
         page = st.number_input("Page", 1, (len(shown) + 11) // 12) if len(shown) > 12 else 1
         for e in shown[12 * (page - 1) : 12 * page]:
-            show_result(*e)
+            show_result(*e, cfg)
+
+
+def import_reddit_post(db, items, cfg):
+    with st.expander("Import an r/legodeal post"):
+        st.caption(
+            "Paste a recent [r/legodeal](https://www.reddit.com/r/legodeal/new/) title with one set number and one US sale price. Manual reports expire in 24 hours and never trigger alerts."
+        )
+        with st.form("reddit-post"):
+            title = st.text_input("Reddit post title", max_chars=300)
+            url = st.text_input("Reddit post URL", max_chars=1024)
+            if st.form_submit_button("Import post", disabled=not cfg.zip_code):
+                number = t.save_reddit_report(db, items, title, url, cfg.zip_code, int(time()))
+                if number:
+                    st.success(f"Saved a reported price for {number} {items[number].name}.")
+                else:
+                    st.warning(
+                        "Use a full reddit.com/r/legodeal/comments/ link and a single catalog set priced below retail. Local, used and conditional deals are excluded."
+                    )
 
 
 def explore(db, items, cfg, demo):
@@ -365,13 +1008,21 @@ def explore(db, items, cfg, demo):
         )
     else:
         st.caption(
-            "Savings exclude shipping and fees. Choose Delivered total to require a complete quote."
+            "Reported prices may include shipping. Choose Delivered total to require a complete checkout quote."
         )
+    within = st.checkbox(
+        "Within my discount thresholds before unknown charges",
+        help="Checks both the dollar and percentage thresholds. Confirm shipping, seller feedback and launch price before buying.",
+    )
     theme, price, pct, minimum = st.columns([2, 1, 1, 1])
     themes = theme.multiselect("Theme", sorted({i.theme for i in items.values()}))
     budget = price.number_input("Max price ($)", 0.01, value=None)
     percent = pct.number_input("Minimum off (%)", 0, 100, value=0)
     pieces = minimum.number_input("Min pieces", 0, value=0)
+    if not demo:
+        import_reddit_post(db, items, cfg)
+    now = int(time())
+    entries = t.listings(db, cfg, now)
     with st.expander("More filters"):
         a, b, c = st.columns(3)
         years = a.multiselect(
@@ -379,9 +1030,15 @@ def explore(db, items, cfg, demo):
         )
         max_pieces = a.number_input("Max pieces", 1, value=None)
         age = a.number_input("Builder age", 1, 99, value=None)
-        markets = b.multiselect(
-            "Store",
-            ["Amazon", "Walmart", "Target", "LEGO", "Brick Owl", "eBay", "BrickLink", "Other"],
+        markets = b.multiselect("Store", get_args(Market))
+        providers = b.multiselect(
+            "Price source",
+            sorted(
+                {
+                    t.price_source(o, origin)
+                    for _, o, _, _, origin, _ in t.current_quotes(entries, now)
+                }
+            ),
         )
         conditions = b.multiselect(
             "Condition",
@@ -403,8 +1060,6 @@ def explore(db, items, cfg, demo):
         and (age is None or i.min_age is not None and i.min_age <= age)
         and (not verified or i.verified)
     }
-    now = int(time())
-    entries = t.listings(db, cfg, now)
     quoted = {
         item.number for item, *_ in t.current_quotes(entries, now) if item.number in candidates
     }
@@ -434,10 +1089,12 @@ def explore(db, items, cfg, demo):
         budget=D(str(budget)) if budget is not None else None,
         savings=saved,
         markets=markets,
+        providers=providers,
         conditions=conditions,
         free_shipping=free,
         qualified=qualified,
         min_score=score,
+        pricing=cfg if within else None,
     )
     st.write(
         f"**{len(matches):,} sets below retail** · {len(quoted):,} with recent quotes across {len(candidates):,} catalog matches"
@@ -456,9 +1113,15 @@ def explore(db, items, cfg, demo):
             basis: float(m.price),
             "Off": float(m.percent),
             "Save": float(m.saved),
+            "Room for fees": float(cfg.allowance(m.item.msrp, m.offer.price))
+            if m.offer.total is None
+            else None,
+            "Seller": m.offer.seller or None,
+            "Feedback count": m.offer.feedback_count,
             "US retail": float(m.item.msrp),
             "MSRP": "Verified" if m.item.verified else "Verify",
             "Store": m.offer.market,
+            "Source": t.price_source(m.offer, m.origin),
             "Offer": m.offer.url or None,
             "Pieces": m.item.pieces,
             "Year": m.item.year,
@@ -467,7 +1130,6 @@ def explore(db, items, cfg, demo):
             "Score": m.result.score,
             "Confidence": m.result.confidence,
             "Status": m.result.grade,
-            "Source": m.origin,
             "As of": t.when(m.seen),
         }
         for m in matches
@@ -479,7 +1141,7 @@ def explore(db, items, cfg, demo):
         column_config={
             **{
                 name: st.column_config.NumberColumn(format="$%.2f")
-                for name in (basis, "Save", "US retail")
+                for name in (basis, "Save", "US retail", "Room for fees")
             },
             "Off": st.column_config.NumberColumn(format="%.1f%%"),
             "Offer": st.column_config.LinkColumn(display_text="Open"),
@@ -489,31 +1151,87 @@ def explore(db, items, cfg, demo):
         "Inspect a match", [m.item.number for m in matches], format_func=lambda x: label(items, x)
     )
     match = next(m for m in matches if m.item.number == n)
+    if match.offer.total is None:
+        st.write(shipping_note(match.item, match.offer.price, cfg))
     if match.result.reasons:
         st.caption(" · ".join(match.result.reasons))
     st.button("Compare stores", on_click=open_comparison, args=(n,))
     if not demo:
+        st.button("Verify this listing", on_click=start_verification, args=(n, match.offer))
         watch_editor(db, n, t.watchlist(db).get(n), t.item_targets(db).get(n))
+
+
+def start_verification(number, offer):
+    st.session_state["navigation"] = "Check a listing"
+    st.session_state["check_set"] = number
+    st.session_state["candidate"] = (number, offer)
 
 
 def checker(db, items, cfg):
     st.write(
         "Paste a listing link and enter the quoted amounts for your ZIP. Leave unknown costs blank. Enter zero for confirmed free shipping or no fees."
     )
-    n = st.selectbox("Set", list(items), format_func=lambda x: label(items, x))
+    n = st.selectbox("Set", list(items), format_func=lambda x: label(items, x), key="check_set")
+    candidate_number, prior = st.session_state.get("candidate", (None, None))
+    if n != candidate_number:
+        prior = None
+        st.session_state.pop("candidate", None)
+    if prior:
+        st.caption(
+            "Confirm the report at the store. Use the actual listing title and direct listing URL in the form."
+        )
+        if prior.url:
+            st.link_button("Open reported offer", prior.url)
+        if prior.feedback_count is not None:
+            st.caption(
+                f"Brick Owl reports {prior.feedback_count:,} feedback entries. Check the positive rating and recent comments separately."
+            )
+        if st.button("Clear reported offer"):
+            del st.session_state["candidate"]
+            st.rerun()
     item = items[n]
     search_links(item)
     comparison_links(item)
-    with st.form("quote-" + n):
+    if not item.verified:
+        with st.expander("Confirm original US MSRP"):
+            st.write(
+                "Check the original US launch price against a dated source. Saving updates this set for future comparisons."
+            )
+            if item.source.startswith("https://"):
+                st.link_button("Catalog reference", item.source)
+            with st.form("verify-" + n):
+                msrp = st.number_input("Original US price ($)", 0.01, value=float(item.msrp))
+                reference = st.text_input("Launch price source (https://)")
+                confirmed = st.checkbox("I verified the original US price for this exact set")
+                if st.form_submit_button("Save verified MSRP"):
+                    if not confirmed or not re.fullmatch(
+                        r"https://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:/\S*)?", reference.strip()
+                    ):
+                        st.error("Confirm the price and include the source URL.")
+                    else:
+                        verified = Set.model_validate(
+                            item.model_dump()
+                            | {"verified": True, "msrp": msrp, "source": reference.strip()}
+                        )
+                        with db:
+                            t.save_item(db, verified)
+                        st.rerun()
+    st.caption(
+        shipping_note(item, prior.price, cfg)
+        if prior
+        else f"Delivered price ceiling {money(cfg.ceiling(item.msrp))}"
+    )
+    with st.form("quote-" + n + (t.manual_id(prior.market, prior.url) if prior else "")):
         title = st.text_input("Listing title exactly as advertised")
         url = st.text_input("Listing URL (https://)")
         a, b, c = st.columns(3)
+        markets = get_args(Market)
         market = a.selectbox(
-            "Marketplace", ["eBay", "Brick Owl", "BrickLink", *retailer_links(item), "Other"]
+            "Marketplace", markets, index=markets.index(prior.market) if prior else 0
         )
         condition = b.selectbox("Advertised condition", ["Sealed", "Complete used", "Unknown"])
-        seller = c.text_input("Seller name")
-        price = a.number_input("Price ($)", 0.01, value=None)
+        seller = c.text_input("Seller name", value=prior.seller if prior else "")
+        price = a.number_input("Price ($)", 0.01, value=float(prior.price) if prior else None)
         shipping = b.number_input("Shipping ($)", 0.0, value=None)
         fees = c.number_input("Mandatory fees ($)", 0.0, value=None)
         positive = a.number_input("Positive feedback (%)", 0.0, 100.0, value=None)
@@ -832,13 +1550,12 @@ def compare_stores(db, items, cfg, demo):
             {
                 "Store": offer.market,
                 "Seller": offer.seller or "Check store",
+                "Feedback count": offer.feedback_count,
                 "Item": float(offer.price),
                 "Shipping": float(offer.shipping) if offer.shipping is not None else None,
                 "Fees": float(offer.fees) if offer.fees is not None else None,
                 "Delivered": float(offer.total) if offer.total is not None else None,
-                "Source": "Brickset RSS"
-                if offer.market == "Amazon" and origin == "Live"
-                else origin,
+                "Source": t.price_source(offer, origin),
                 "As of": t.when(seen),
                 "Status": result.grade,
                 "Link": offer.url or None,
@@ -867,7 +1584,7 @@ def compare_stores(db, items, cfg, demo):
     else:
         st.info("No recent quotes for this set. Save a price above or refresh listings.")
     st.caption(
-        "Amazon discounts come from [Brickset Bargain Watch](https://brickset.com/feed/amazon/us) for the past 24 hours. Retail checkout quotes expire after 24 hours. Marketplace listings expire after five hours."
+        "Comparison sites may include shipping in reported prices. Reports and saved quotes expire after 24 hours. Direct marketplace listings expire after five hours."
     )
     if not demo:
         watch_editor(db, n, t.watchlist(db).get(n), t.item_targets(db).get(n))
@@ -882,7 +1599,9 @@ def history(db, items):
         sorted(items, key=lambda k: k not in observed),
         format_func=lambda x: label(items, x),
     )
-    cond = st.radio("Condition history", ["Sealed", "Complete used"], horizontal=True)
+    cond = st.radio(
+        "Condition history", ["Sealed", "Unconfirmed new", "Complete used"], horizontal=True
+    )
     st.link_button("Compare eBay sold listings", sources.sold_url(items[n], cond))
     now = int(time())
     b = t.benchmark(db, n, cond, now)
@@ -979,8 +1698,18 @@ def configure(db, cfg, items):
         "Credentials are loaded from the project's .env. Restart after changing keys. Connected status requires a successful refresh."
     )
     for name, keys in sources.KEYS.items():
+        if not keys:
+            st.text(name + "  •  Public US deals")
+            continue
+        if name == "BrickEconomy" and not sources.ready(name):
+            st.text(
+                "BrickEconomy  •  Optional Premium plan. Confirm MSRP in Check a listing for free."
+            )
+            continue
         if name == "eBay" and sources.ebay_sandbox():
-            st.text("eBay  •  Sandbox keys detected. Live search requires production keys.")
+            st.text(
+                "eBay  •  Sandbox keys detected. BrickFact and BrickDiscounts can report offers. Direct search requires production keys."
+            )
             continue
         st.text(
             name
@@ -988,6 +1717,11 @@ def configure(db, cfg, items):
             + ("Keys present" if sources.ready(name) else "Add " + " and ".join(keys))
         )
     st.caption("API setup guides")
+    st.markdown(
+        "[BrickPicker retail API](https://brickpicker.com/developers/api) · "
+        "[Reddit API access](https://support.reddithelp.com/hc/en-us/articles/14945211791892-Reddit-Data-API-Wiki) · "
+        "[r/legodeal](https://www.reddit.com/r/legodeal/new/)"
+    )
     st.markdown(
         "[eBay](https://developer.ebay.com/api-docs/buy/buy-requirements.html) · [Brick Owl](https://www.brickowl.com/user/api_keys) · [Brickset](https://brickset.com/article/52666) · [BrickLink](https://www.bricklink.com/v2/api/welcome.page) · [BrickEconomy](https://www.brickeconomy.com/api-reference.aspx)"
     )
@@ -1072,16 +1806,30 @@ def main():
                 if not sources.ready("Brick Owl") and (
                     not sources.ready("eBay") or sources.ebay_sandbox()
                 ):
-                    st.caption("Manual mode · add marketplace keys to search automatically.")
-                for name, stamp, info in db.execute("SELECT * FROM runs"):
-                    st.caption(f"{name} · {t.when(stamp)} · {info}")
+                    st.caption("Public deals enabled · direct marketplace search needs live keys.")
+                runs = list(
+                    db.execute("SELECT * FROM runs WHERE source != 'Desktop' ORDER BY seen DESC")
+                )
+                if runs:
+                    failures = sum(info.startswith("Failed") for _, _, info in runs)
+                    st.caption(f"Last check · {t.when(runs[0][1])}")
+                    with st.expander(
+                        f"Source status · {failures} failed" if failures else "Source status"
+                    ):
+                        for name, stamp, info in runs:
+                            st.caption(f"{name} · {t.when(stamp)} · {info}")
+                        for stamp, info in db.execute(
+                            "SELECT seen, status FROM runs WHERE source='Desktop'"
+                        ):
+                            st.caption(f"Desktop · {t.when(stamp)} · {info}")
             st.divider()
             st.caption("US prices · shipping included when known · sales tax excluded")
         if demo:
             st.warning(
                 "DEMO   /   Fictional listings, sellers and history. Turn off Explore demo to use your own data."
             )
-        st.title({"Deals": "Find your next build", "Browse sets": "Set catalog"}.get(page, page))
+        if page != "Deals":
+            st.title({"Browse sets": "Set catalog"}.get(page, page))
         if page == "Settings":
             configure(db, cfg, items)
         elif page == "Explore discounts":
@@ -1116,7 +1864,7 @@ def main():
                     t.remove_watch(db, n)
                     st.rerun()
         else:
-            dashboard(items, cfg, t.listings(db, cfg), watched, demo)
+            dashboard(db, items, cfg, t.listings(db, cfg), watched, demo)
 
 
 main()

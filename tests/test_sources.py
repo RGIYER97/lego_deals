@@ -71,6 +71,9 @@ def test_sandbox_skips_live_refresh(monkeypatch):
 def test_owl_lots_by_id():
     lot = {
         "lot_id": "101",
+        "feedback_count": "196",
+        "minimum_order": "310.00",
+        "minimum_lot_average": "10.00",
         "base_currency": "USD",
         "price": "310.000",
         "lot_condition": "news",
@@ -89,12 +92,17 @@ def test_owl_lots_by_id():
                 "102": lot | {"base_currency": "GBP"},
                 "103": lot | {"lot_condition": "used"},
                 "104": lot | {"set_number": "10316-2"},
+                "105": lot | {"minimum_order": "310.01"},
+                "106": lot | {"qty": 0},
+                "107": lot | {"minimum_lot_average": "400.00"},
             },
         )
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         (offer,) = sources.owl(client, item)
         assert offer.price == 310 and offer.url == lot["url"]
+        assert offer.feedback_count == 196
+        assert offer.feedback is None and offer.positive is None
         assert offer.total is None and not evaluate(item, offer, cfg).qualifies
 
 

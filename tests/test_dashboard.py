@@ -114,3 +114,23 @@ def test_store_comparison_and_history(tmp_path, monkeypatch):
     assert [m.value for m in app.metric] == ["$315.00"] * 3
     next(w for w in app.radio if w.label == "Price basis").set_value("Item only").run()
     assert not app.exception and [m.value for m in app.metric] == ["$300.00"] * 3
+
+
+def test_import_reddit_post_and_filter_by_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "HOME", tmp_path)
+    db = t.connect()
+    t.save_config(db, t.Settings(zip_code="10001"))
+    db.close()
+    app = AppTest.from_file(str(t.ROOT / "app.py"), default_timeout=30).run()
+    app.sidebar.radio[0].set_value("Explore discounts").run()
+    app.text_input[0].set_value("[US Mercari] LEGO 10316 $285")
+    app.text_input[1].set_value("https://www.reddit.com/r/legodeal/comments/abc123/test/")
+    next(w for w in app.main.button if w.label == "Import post").click().run()
+    assert not app.exception and app.success
+    source = next(w for w in app.multiselect if w.label == "Price source")
+    source.set_value(["r/legodeal (manual)"]).run()
+    assert app.dataframe[0].value["Store"].tolist() == ["Mercari"]
+    next(w for w in app.radio if w.label == "Compare against US retail").set_value(
+        "Delivered total"
+    ).run()
+    assert not app.exception and not app.dataframe

@@ -8,7 +8,6 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-import sources
 import tracker as t
 
 LABEL = "local.lego-deal-finder.refresh"
@@ -80,12 +79,8 @@ def main():
         PLIST.unlink(missing_ok=True)
         return
     with closing(t.connect()) as db:
-        if not t.settings(db).zip_code or not (
-            sources.ready("Brick Owl")
-            or sources.ready("Brickset")
-            or (sources.ready("eBay") and not sources.ebay_sandbox())
-        ):
-            parser.error("Save a delivery ZIP and configure an approved marketplace first.")
+        if not t.settings(db).zip_code:
+            parser.error("Save a delivery ZIP first.")
         if action == "run":
             refresh(db)
             for src, stamp, info in db.execute("SELECT * FROM runs"):

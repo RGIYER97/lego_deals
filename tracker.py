@@ -4,6 +4,7 @@ import csv
 import fcntl
 import os
 import sqlite3
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ import httpx
 from dotenv import load_dotenv
 from pydantic import TypeAdapter
 
+import discovery
 import sources
 from deals import GRADES, Benchmark, D, Offer, Result, Set, Settings, evaluate, issues
 
@@ -24,6 +26,7 @@ ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 HOME = Path(os.getenv("LEGO_DATA_DIR", ROOT / "data"))
 HOUR = 3600
+BRICKLINK_TTL = 6 * HOUR
 DAY = 24 * HOUR
 year_catalog = TypeAdapter(list[Set])
 MIN_ALERT_PIECES = 201
@@ -55,6 +58,10 @@ def connect(path=None):
     CREATE TABLE IF NOT EXISTS benchmarks(number TEXT, condition TEXT, seen INTEGER, doc TEXT, PRIMARY KEY(number,condition));
     CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, number TEXT, condition TEXT, key TEXT, seller TEXT, total TEXT, seen INTEGER, summary TEXT, url TEXT);
     CREATE TABLE IF NOT EXISTS runs(source TEXT PRIMARY KEY, seen INTEGER, status TEXT);
+    CREATE TABLE IF NOT EXISTS hidden_sets(number TEXT PRIMARY KEY, duration TEXT NOT NULL,
+        stamp INTEGER NOT NULL, basis TEXT, price TEXT);
+    CREATE TABLE IF NOT EXISTS saved_searches(name TEXT PRIMARY KEY COLLATE NOCASE, filters TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS finder_visit(id INTEGER PRIMARY KEY, visited INTEGER, prices TEXT);
     CREATE TABLE IF NOT EXISTS checked_sets(number TEXT PRIMARY KEY, seen INTEGER);
     """)
     if db.execute("PRAGMA user_version").fetchone()[0] < 1:
@@ -186,8 +193,10 @@ def record(db, number, o, origin, zipcode, stamp):
     )
     if issues(item, o.title, o.condition):
         return
-    if (o.domestic and not o.concerns) or (
-        origin == "Live" and o.market in ("Brick Owl", "Amazon")
+    if (
+        origin in discovery.PROVIDERS
+        or (o.domestic and not o.concerns)
+        or (origin == "Live" and o.market in ("Brick Owl", "Amazon"))
     ):
         db.execute(
             "INSERT OR REPLACE INTO item_history VALUES(?,?,?,?,?)",
@@ -225,7 +234,7 @@ def price_windows(prices, now):
 def benchmark(db, number, condition, stamp):
     row = db.execute(
         "SELECT doc FROM benchmarks WHERE number=? AND condition=? AND seen>=?",
-        (number, condition, stamp - 7 * DAY),
+        (number, condition, stamp - BRICKLINK_TTL),
     ).fetchone()
     return Benchmark.model_validate_json(row[0]) if row and row[0] else None
 
@@ -266,6 +275,8 @@ def listings(db, cfg, stamp=None):
 
 
 def lifetime(offer, origin):
+    if origin in discovery.PROVIDERS:
+        return discovery.MAX_AGE
     return DAY if origin == "Manual" or offer.market == "Amazon" else 5 * HOUR
 
 
@@ -307,7 +318,7 @@ def store_quotes(db, cfg, number, now):
     quotes = [
         entry
         for entry in current_quotes(listings(db, cfg, now), now)
-        if entry[0].number == number and entry[1].condition == "Sealed"
+        if entry[0].number == number and entry[1].condition in ("Sealed", "Unconfirmed new")
     ]
     return sorted(quotes, key=lambda e: (e[1].total or D("Infinity"), e[1].price))
 
@@ -334,6 +345,31 @@ def advertised_condition(offer, origin):
     return offer.condition
 
 
+def price_source(offer, origin):
+    if origin.startswith("BrickDeals.us · "):
+        return "BrickDeals.us"
+    if origin == "BrickFact eBay":
+        return "BrickFact"
+    if origin == "Live":
+        return "Brickset RSS" if offer.market == "Amazon" else offer.market
+    if origin == "Manual" and offer.condition == "Unconfirmed new":
+        return "r/legodeal (manual)"
+    return origin
+
+
+def save_reddit_report(db, items, title, url, zipcode, stamp):
+    """Store a user-supplied post separately from the automated feed and alerts."""
+    if not zipcode:
+        return
+    offer = discovery.community_offer("r/legodeal", items, title, url.strip())
+    if offer:
+        number = offer.id
+        offer.id = manual_id("r/legodeal", offer.url)
+        with db:
+            record(db, number, offer, "Manual", zipcode, stamp)
+        return number
+
+
 def discounts(
     entries,
     numbers,
@@ -344,15 +380,19 @@ def discounts(
     budget=None,
     savings=0,
     markets=(),
+    providers=(),
     conditions=(),
     free_shipping=False,
     qualified=False,
     min_score=0,
+    pricing=None,
 ):
     """Filter offers before picking the cheapest matching quote per set."""
     best = {}
     for item, offer, result, _, origin, seen in current_quotes(entries, now):
         if item.number not in numbers or (markets and offer.market not in markets):
+            continue
+        if providers and price_source(offer, origin) not in providers:
             continue
         if conditions and advertised_condition(offer, origin) not in conditions:
             continue
@@ -361,6 +401,8 @@ def discounts(
         if (qualified and not result.qualifies) or result.score < min_score:
             continue
         price = offer.total if delivered else offer.price
+        if pricing and (offer.total or offer.price) > pricing.ceiling(item.msrp):
+            continue
         if price is None or price >= item.msrp or (budget is not None and price > budget):
             continue
         saved = item.msrp - price
@@ -377,13 +419,16 @@ def best_target_prices(entries, watched, item_limits, stamp):
     best = {}
     for item, offer, result, _, origin, seen in entries:
         if (
-            origin != "Live"
+            (origin != "Live" and origin not in discovery.PROVIDERS)
             or item.pieces < MIN_ALERT_PIECES
             or not offer.active
             or not offer.fixed
         ):
             continue
-        if seen != stamp and not (offer.market == "Amazon" and stamp - DAY <= seen <= stamp):
+        if seen != stamp and not (
+            (origin in discovery.PROVIDERS or offer.market == "Amazon")
+            and stamp - DAY <= seen <= stamp
+        ):
             continue
         if offer.condition == "Unknown" or issues(item, offer.title, offer.condition):
             continue
@@ -392,7 +437,11 @@ def best_target_prices(entries, watched, item_limits, stamp):
             or "Recheck destination ZIP" in result.reasons
         ):
             continue
-        if offer.market not in ("Brick Owl", "Amazon") and (offer.concerns or not offer.domestic):
+        if (
+            origin == "Live"
+            and offer.market not in ("Brick Owl", "Amazon")
+            and (offer.concerns or not offer.domestic)
+        ):
             continue
 
         delivered = watched.get(item.number)
@@ -409,11 +458,12 @@ def best_target_prices(entries, watched, item_limits, stamp):
         if not delivered and not item_limit:
             limits.append(("catalog", None, price))
         for basis, limit, target_price in limits:
-            key = (item.number, offer.condition, basis)
+            condition = "Sealed" if offer.condition == "Unconfirmed new" else offer.condition
+            key = (item.number, condition, basis)
             meets = price <= ceiling and (limit is None or target_price <= limit)
             rank = (not meets, price, -result.score)
             if key not in best or rank < best[key][0]:
-                best[key] = rank, limit, item, offer, result
+                best[key] = rank, limit, item, offer, result, origin
     return best
 
 
@@ -421,7 +471,7 @@ def notify(db, entries, watched, stamp):
     messages = []
     best = best_target_prices(entries, watched, item_targets(db), stamp)
     alerted = set()
-    for key, (rank, limit, item, offer, result) in best.items():
+    for key, (rank, limit, item, offer, result, origin) in best.items():
         missed, price, _ = rank
         lookup = "number=? AND condition=? AND basis=?"
         if missed:
@@ -434,7 +484,7 @@ def notify(db, entries, watched, stamp):
                 continue
             previous = db.execute(
                 "SELECT seller FROM notices WHERE number=? AND condition=? ORDER BY id DESC LIMIT 1",
-                (item.number, offer.condition),
+                (item.number, key[1]),
             ).fetchone()
             if previous and previous[0] == seller:
                 continue
@@ -443,20 +493,24 @@ def notify(db, entries, watched, stamp):
         if limit:
             db.execute(
                 "INSERT OR REPLACE INTO target_hits VALUES(?,?,'catalog',?)",
-                (item.number, offer.condition, str(price)),
+                (item.number, key[1], str(price)),
             )
-        listing_key = key_for(offer, "Live")
+        listing_key = key_for(offer, origin)
         if listing_key in alerted:
             continue
         alerted.add(listing_key)
         basis = "item before shipping and fees" if offer.total is None else "delivered"
+        if origin in discovery.PROVIDERS:
+            basis = "reported price · confirm checkout total"
         reference = "MSRP" if item.verified else "catalog retail · verify MSRP"
         percent = 100 * (item.msrp - price) / item.msrp
         summary = (
             f"{item.number} {item.name} · {item.pieces:,} pieces · {percent:.1f}% off · "
             f"${price:.2f} {basis} · ${item.msrp:.2f} {reference} · {offer.market} · "
-            f"{advertised_condition(offer, 'Live')}"
+            f"{advertised_condition(offer, origin)}"
         )
+        if origin in discovery.PROVIDERS:
+            summary += f" via {origin}"
         if limit:
             summary += f" · {key[2]} target ${limit:.2f}"
         if result.reasons:
@@ -465,7 +519,7 @@ def notify(db, entries, watched, stamp):
             "INSERT INTO notices(number,condition,key,seller,total,seen,summary,url) VALUES(?,?,?,?,?,?,?,?)",
             (
                 item.number,
-                offer.condition,
+                key[1],
                 listing_key,
                 seller,
                 str(offer.total) if offer.total is not None else None,
@@ -513,6 +567,58 @@ def refresh_amazon(db, client, items, zipcode, stamp, only=None):
         status(db, "Amazon via Brickset", f"{scope}{len(discounts)} matching discounts · past 24h")
 
 
+def refresh_reports(db, client, items, watched_items, zipcode, stamp, only=None):
+    catalog_scope = {item.number: item for item in items}
+    refreshed = set()
+    for name, fetch in discovery.PROVIDERS.items():
+        if not sources.ready(name):
+            with db:
+                status(db, name, "Credentials needed")
+            continue
+        scope = catalog_scope
+        if name == "BrickPicker":
+            # The API bills by set. Reserve automatic lookups for watched sets.
+            selected = items if only and len(only) == 1 else watched_items[:10]
+            scope = {item.number: item for item in selected if item.number.isdecimal()}
+            if not scope:
+                with db:
+                    status(db, name, "Watch a set or refresh a single set to check Walmart")
+                continue
+        quotes = {}
+        try:
+            for seen, offer in fetch(client, scope, stamp):
+                if offer.id not in scope or not stamp - discovery.MAX_AGE < seen <= stamp:
+                    continue
+                key = (offer.market, offer.id)
+                if key not in quotes or seen > quotes[key][0]:
+                    quotes[key] = seen, offer
+        except (
+            httpx.HTTPError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            ArithmeticError,
+            ET.ParseError,
+            OverflowError,
+        ) as exc:
+            with db:
+                status(db, name, "Failed · " + sources.message(exc))
+            continue
+        with db:
+            if only or name == "BrickPicker":
+                db.executemany(
+                    "DELETE FROM offers WHERE origin=? AND number=?", [(name, n) for n in scope]
+                )
+            else:
+                db.execute("DELETE FROM offers WHERE origin=?", (name,))
+            for seen, offer in quotes.values():
+                record(db, offer.id, offer, name, zipcode, seen)
+                refreshed.add(key_for(offer, name))
+            status(db, name, scope_label(only) + f"{len(quotes)} reported prices")
+    return refreshed
+
+
 def sync(db, only=None):
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (HOME / "refresh.lock").open("a") as lock:
@@ -553,7 +659,8 @@ def refresh(db, only=None):
         start = (batch * n) % len(group)
         return (group[start:] + group[:start])[:n]
 
-    watches = rotate([s for s in items if s.number in watched], 25)
+    watched_items = [s for s in items if s.number in watched]
+    watches = rotate(watched_items, 25)
     other = [s for s in items if s.number not in watched]
     selected = watches + rotate(other, 40)
     notices = []
@@ -563,6 +670,9 @@ def refresh(db, only=None):
         )
         if sources.ready("Brickset"):
             refresh_amazon(db, client, items, cfg.zip_code, stamp, only)
+        refreshed = refresh_reports(
+            db, client, items, rotate(watched_items, 10), cfg.zip_code, stamp, only
+        )
         for source in ["BrickEconomy", "BrickLink", "eBay", "Brick Owl"]:
             if source == "eBay" and sources.ebay_sandbox():
                 with db:
@@ -603,7 +713,7 @@ def refresh(db, only=None):
                         for cond in ["Sealed", "Complete used"] if cfg.used else ["Sealed"]:
                             if db.execute(
                                 "SELECT 1 FROM benchmarks WHERE number=? AND condition=? AND seen>?",
-                                (item.number, cond, stamp - DAY),
+                                (item.number, cond, stamp - BRICKLINK_TTL),
                             ).fetchone():
                                 continue
                             b = sources.sold(bl, item, cond)
@@ -681,9 +791,13 @@ def refresh(db, only=None):
         db.execute("DELETE FROM history WHERE seen<?", (stamp - 180 * DAY,))
         db.execute("DELETE FROM item_history WHERE seen<?", (stamp - 180 * DAY,))
         db.execute("DELETE FROM offers WHERE seen<?", (stamp - 7 * DAY,))
-        entries = listings(db, cfg, stamp)
-        if only:
-            entries = [entry for entry in entries if entry[0].number in only]
+        # A provider outage can leave recent prices visible, but must not issue new alerts.
+        entries = [
+            entry
+            for entry in listings(db, cfg, stamp)
+            if (not only or entry[0].number in only)
+            and (entry[4] not in discovery.PROVIDERS or key_for(entry[1], entry[4]) in refreshed)
+        ]
         notices = notify(db, entries, watchlist(db), stamp)
     return notices
 
