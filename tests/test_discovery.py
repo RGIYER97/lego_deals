@@ -101,7 +101,7 @@ def test_scores_and_sold_search(db):
     assert evaluate(item, offer, cfg, sold, Decimal(230), Decimal(".12")).score < full.score
     offer.shipping = None
     partial = evaluate(item, offer, cfg)
-    assert partial.points["Shipping and fees"] is None and partial.confidence == "Low"
+    assert partial.evidence["Checkout costs"] == 10 and partial.confidence == "Low"
     params = parse_qs(urlsplit(sources.sold_url(item, "Sealed")).query)
     assert params["LH_Complete"] == params["LH_Sold"] == ["1"]
     assert "10316" in params["_nkw"][0] and "sealed" in params["_nkw"][0]

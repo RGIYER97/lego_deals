@@ -22,7 +22,8 @@ from tracker import (
 
 SORTS = (
     "Recommended",
-    "True deal score",
+    "Deal quality",
+    "Purchase confidence",
     "Fan rating",
     "Below typical eBay price",
     "Biggest discount",
@@ -56,15 +57,35 @@ class Filters:
     tracked_low: bool = False
     min_stars: D = field(default_factory=D)
     min_score: int = 0
+    min_confidence: int = 0
+    hide_owned: bool = True
+    group_id: int | None = None
     sort: str = SORTS[0]
 
 
 _search = TypeAdapter(Filters)
 
 
+def read_filters(data):
+    filters = _search.validate_json(data)
+    return replace(filters, sort="Deal quality") if filters.sort == "True deal score" else filters
+
+
+def set_default(db, filters):
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO finder_defaults VALUES(1,?)", (_search.dump_json(filters),)
+        )
+
+
+def default_filters(db):
+    row = db.execute("SELECT filters FROM finder_defaults WHERE id=1").fetchone()
+    return read_filters(row[0]) if row else Filters()
+
+
 def saved_searches(db):
     return {
-        name: _search.validate_json(data)
+        name: read_filters(data)
         for name, data in db.execute("SELECT name, filters FROM saved_searches ORDER BY name")
     }
 
@@ -94,6 +115,8 @@ class Pick(Discount):
     other_price: D | None = None
     daily_lows: tuple[tuple[str, D], ...] = ()
     allowance: D = field(default_factory=D)
+    owned: bool = False
+    list_ids: frozenset[int] = field(default_factory=frozenset)
 
     def with_allowance(self, amount):
         """Return a separate view when a search simulates unknown charges."""
@@ -298,7 +321,10 @@ def shortlist(quotes, cfg, filters=Filters(), watched=()):
         if m.display_savings <= 0:
             continue
         if (
-            (filters.stores and offer.market not in filters.stores)
+            (filters.hide_owned and m.owned)
+            or (filters.group_id is not None and filters.group_id not in m.list_ids)
+            or m.result.confidence_score < filters.min_confidence
+            or (filters.stores and offer.market not in filters.stores)
             or (filters.themes and item.theme not in filters.themes)
             or (filters.watchlist and item.number not in watched)
             or (filters.budget is not None and m.display_cost > filters.budget)
@@ -357,13 +383,15 @@ def ranking(cfg, sort):
             not meets_size_and_discount(m),
             m.display_cost > cfg.ceiling(m.item.msrp),
             -m.result.score,
+            -m.result.confidence_score,
             -m.display_percent,
             -m.display_savings,
         )
 
     order = {
         "Recommended": priority,
-        "True deal score": lambda m: -m.result.score,
+        "Deal quality": lambda m: -m.result.score,
+        "Purchase confidence": lambda m: -m.result.confidence_score,
         "Fan rating": lambda m: -(m.item.stars or 0),
         "Below typical eBay price": lambda m: (
             -m.result.ebay_discount if m.result.ebay_discount is not None else D("Infinity")
@@ -473,7 +501,9 @@ def export_picks(groups, cfg, visit):
             "Positive percent",
             "Fan stars out of 5",
             "Fan sites",
-            "True deal score",
+            "Deal quality",
+            "Purchase confidence",
+            "Owned",
             "Seller reliability",
             "Feedback score",
             "Status",
@@ -527,6 +557,8 @@ def export_picks(groups, cfg, visit):
             item.stars,
             ", ".join(r.site for r in item.ratings),
             m.result.score,
+            m.result.confidence_score,
+            m.owned,
             m.result.reliability,
             o.feedback,
             m.result.grade,

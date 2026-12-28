@@ -63,7 +63,7 @@ def test_shipping_and_feedback_are_estimates_not_verified_quotes(db):
     entries = t.listings(db, CFG, NOW)
     (match,) = f.offers(entries, NOW, CFG)
     assert match.result.reliability == "98%+ reported" and not match.result.reliable
-    assert match.result.points["Seller"] is None and not match.result.qualifies
+    assert match.result.evidence["Seller evidence"] == 0 and not match.result.qualifies
     assert match.with_allowance(D(12)).display_cost == D("303.91")
     assert match.with_allowance(D(4)).display_cost == 300
     assert f.checkout_total(match, 2) == 302

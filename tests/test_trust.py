@@ -141,7 +141,7 @@ def test_seller_evidence(db, changes, label, reliable, risky):
     item = t.catalog(db)["10316"]
     r = evaluate(item, OFFER.model_copy(update=changes), CFG)
     assert (r.reliability, r.reliable, r.risky) == (label, reliable, risky)
-    assert bool(r.points["Seller"]) == reliable
+    assert bool(r.evidence["Seller evidence"]) == reliable
     assert r.qualifies == reliable
 
 
@@ -150,9 +150,11 @@ def test_partial_charges_and_unverified_msrp(db):
     partial = OFFER.model_copy(update={"fees": None, "shipping": D(60)})
     r = evaluate(item, partial, CFG)
     full = evaluate(item, OFFER, CFG)
-    assert r.score < full.score and r.points["Shipping and fees"] is None
+    assert r.score < full.score and r.evidence["Checkout costs"] == 15
     assert r.points["Retail discount"] < full.points["Retail discount"]
-    assert evaluate(item.model_copy(update={"verified": False}), OFFER, CFG).score < full.score
+    provisional = evaluate(item.model_copy(update={"verified": False}), OFFER, CFG)
+    assert provisional.score == full.score
+    assert provisional.confidence_score < full.confidence_score
     assert not t.notify(db, [(item, partial, r, None, "Live", NOW)], {}, NOW)
 
 
@@ -185,6 +187,7 @@ def test_alerts_and_saved_search_use_stars_score_and_quality(db):
     item = t.catalog(db)["10316"]
     rules = AlertRules(
         min_score=50,
+        min_confidence=80,
         min_stars="4.5",
         watched_only=True,
         delivered_only=True,
@@ -221,7 +224,11 @@ def test_alerts_and_saved_search_use_stars_score_and_quality(db):
     assert not notify(watched, feedback=None)
     assert not notify(watched, feedback=100)
     (alert,) = notify(watched)
-    assert "★ 4.6/5" in alert and "Seller Strong" in alert and "Deal 54/100" in alert
+    assert (
+        "★ 4.6/5" in alert
+        and "Seller Strong" in alert
+        and "Quality 80/100 · Confidence 90/100" in alert
+    )
     assert not notify(watched)
 
 
@@ -262,7 +269,7 @@ def test_save_rules_in_dashboard(tmp_path, monkeypatch):
         str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=30
     ).run()
     app.sidebar.radio[0].set_value("Alerts").run()
-    next(w for w in app.number_input if w.label == "Minimum true deal score").set_value(60)
+    next(w for w in app.number_input if w.label == "Minimum deal quality").set_value(60)
     next(w for w in app.checkbox if w.label == "Watchlist only").check()
     next(w for w in app.button if w.label == "Save alert rules").click().run()
     assert not app.exception
@@ -289,4 +296,4 @@ def test_official_lego_store_is_identified_without_inventing_feedback(db):
     t.record(db, "10316", sale, "LEGO US Sale", CFG.zip_code, NOW)
     result = t.listings(db, CFG, NOW)[0][2]
     assert result.reliability == "LEGO direct"
-    assert not result.reliable and result.points["Seller"] is None
+    assert not result.reliable and result.evidence["Seller evidence"] == 20

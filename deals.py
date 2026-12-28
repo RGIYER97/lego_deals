@@ -93,6 +93,9 @@ class AlertRules(Model):
     min_off: D = Field(default=30, ge=0, le=100)
     savings: Money = D(0)
     min_score: int = Field(default=0, ge=0, le=100)
+    min_confidence: int = Field(default=0, ge=0, le=100)
+    group_id: int | None = Field(default=None, ge=1)
+    skip_owned: bool = True
     min_stars: D = Field(default=0, ge=0, le=5)
     repeat_drop: D = Field(default=5, gt=0, le=100)
     watched_only: bool = False
@@ -306,16 +309,43 @@ class Result(Model):
     market_discount: D | None = None
     points: dict[str, int | None] = {}
 
+    evidence: dict[str, int] = {}
+
+    @property
+    def price_weights(self):
+        weights = SCORE_WEIGHTS.copy()
+        if self.comparison_store:
+            weights["Market comparison"] = 10
+        return weights
+
     @property
     def score(self):
-        return sum(value or 0 for value in self.points.values())
+        # Normalize by available price evidence. Missing seller details never reduce value.
+        weights = self.price_weights
+        possible = sum(weights[key] for key, value in self.points.items() if value is not None)
+        earned = sum(value or 0 for value in self.points.values())
+        return round(100 * earned / possible) if possible else 0
+
+    @property
+    def confidence_score(self):
+        total = sum(self.evidence.values())
+        if (
+            self.risky
+            or "Buyer protection unavailable" in self.reasons
+            or "Unavailable or auction" in self.reasons
+        ):
+            return min(25, total)
+        return min(49, total) if self.reasons else total
 
     @property
     def confidence(self):
-        available = sum(value is not None for value in self.points.values())
-        if self.reasons or available < 4:
-            return "Low"
-        return "High" if available == 6 else "Medium"
+        return (
+            "High"
+            if self.confidence_score >= 75
+            else "Medium"
+            if self.confidence_score >= 50
+            else "Low"
+        )
 
     @property
     def qualifies(self):
@@ -325,33 +355,55 @@ class Result(Model):
 SCORE_WEIGHTS = {
     "Retail discount": 30,
     "Market comparison": 20,
-    "Seller": 20,
     "Prior low": 15,
-    "Shipping and fees": 10,
     "Theme value per piece": 5,
 }
 
 
-def deal_points(item, offer, cfg, benchmark, prior_low, theme_rate):
+CONFIDENCE_WEIGHTS = {
+    "Seller evidence": 30,
+    "Buyer comments": 10,
+    "Checkout costs": 25,
+    "Listing and condition": 15,
+    "Buyer protection": 10,
+    "Verified MSRP": 10,
+}
+
+
+def purchase_evidence(item, offer, cfg, reliability, issue):
+    seller = 0
+    if reliability in ("Strong", "Meets minimums"):
+        rating = max(D(0), (offer.positive - 95) / 5)
+        volume = min(D(1), D(offer.feedback) / max(cfg.feedback, 300))
+        seller = round(30 * rating * volume)
+    comments = min(10, offer.comments_checked or 0) if reliability != "Complaint flags" else 0
+    shipping = 15 if offer.shipping is not None else 7 if offer.us_shipping is not None else 0
+    listing = 5 if offer.active and offer.fixed else 0
+    if not issue and (
+        offer.condition == "Sealed" or (offer.condition == "Complete used" and cfg.used)
+    ):
+        listing += 5
+    return {
+        "Seller evidence": seller,
+        "Buyer comments": comments,
+        "Checkout costs": shipping + (10 if offer.fees is not None else 0),
+        "Listing and condition": listing + (5 if offer.domestic else 0),
+        "Buyer protection": 10 if offer.protected else 0,
+        "Verified MSRP": 10 if item.verified else 0,
+    }
+
+
+def deal_points(item, offer, benchmark, prior_low, theme_rate):
     price = offer.known_cost
     fractions = dict.fromkeys(SCORE_WEIGHTS)
     # Full credit at 50% below MSRP and 30% below a reliable sold median.
     retail = min(D(1), 2 * (1 - price / item.msrp))
-    fractions["Retail discount"] = retail if item.verified else retail * D(".65")
+    fractions["Retail discount"] = retail
     if benchmark and benchmark.count >= 10:
         fractions["Market comparison"] = (1 - price / benchmark.median) / D(".30")
-    risk = seller_reliability(offer, cfg)
-    if risk in ("Below minimum", "Complaint flags"):
-        fractions["Seller"] = D(0)
-    elif risk in ("Strong", "Meets minimums"):
-        rating = max(D(0), (offer.positive - 95) / 5)
-        volume = min(D(1), D(offer.feedback) / max(cfg.feedback, 300))
-        fractions["Seller"] = rating * volume
     if prior_low:
         comparable = offer.total if offer.total is not None else offer.price
         fractions["Prior low"] = 1 - (comparable / prior_low - 1) * 4
-    if offer.total is not None:
-        fractions["Shipping and fees"] = 1 - (offer.total / offer.price - 1) * 5
     if theme_rate:
         fractions["Theme value per piece"] = 2 * (1 - price / item.pieces / theme_rate)
     points = {}
@@ -363,10 +415,11 @@ def deal_points(item, offer, cfg, benchmark, prior_low, theme_rate):
 
 
 def evaluate(item, o, cfg, benchmark=None, prior_low=None, theme_rate=None):
-    points = deal_points(item, o, cfg, benchmark, prior_low, theme_rate)
+    points = deal_points(item, o, benchmark, prior_low, theme_rate)
     reliability = seller_reliability(o, cfg)
     reasons = list(o.concerns)
     issue = issues(item, o.title, o.condition)
+    evidence = purchase_evidence(item, o, cfg, reliability, issue)
     if issue:
         reasons.append(issue)
     if not item.verified:
@@ -392,6 +445,7 @@ def evaluate(item, o, cfg, benchmark=None, prior_low=None, theme_rate=None):
             grade="Review",
             reasons=reasons + ["Shipping or fees unknown"],
             points=points,
+            evidence=evidence,
             reliability=reliability,
         )
     saved = item.msrp - o.total
@@ -423,6 +477,7 @@ def evaluate(item, o, cfg, benchmark=None, prior_low=None, theme_rate=None):
         discount=discount,
         market_discount=market,
         points=points,
+        evidence=evidence,
     )
 
 

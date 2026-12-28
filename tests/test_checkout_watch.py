@@ -120,7 +120,7 @@ def test_watch_explains_smart_rules_and_excludes_ineligible_offers(db):
     watched = {"10316": None}
     rules = AlertRules(min_stars=4, min_score=99, delivered_only=True, reliable_only=True)
     entries = [
-        quote(db, 250),
+        quote(db, 300),
         quote(db, 220, stamp=NOW - t.DAY - 1),
         quote(db, 240, origin="Manual"),
         quote(db, 200, positive=90),
@@ -128,11 +128,11 @@ def test_watch_explains_smart_rules_and_excludes_ineligible_offers(db):
         quote(db, 190, protected=False),
     ]
     check = t.watch_progress(entries, watched, {}, NOW, rules)["10316"]
-    assert check.offer.price == 250 and not check.matches
+    assert check.offer.price == 300 and not check.matches
     assert set(check.blockers) == {
         "Fan rating missing",
         "Seller minimums unconfirmed",
-        "Deal score below 99",
+        "Deal quality below 99",
         "Delivery cost missing",
     }
     assert not t.watch_progress(entries[1:], watched, {}, NOW, rules)

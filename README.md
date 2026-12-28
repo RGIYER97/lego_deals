@@ -19,9 +19,17 @@ Double-click **Open LEGO Deal Finder.command**. If the dashboard is already runn
 **Deals → Top picks** shows all matching sets in one continuous grid. Photos load as you scroll. The price includes every known shipping charge and mandatory fee before tax. The card flags missing charges. Use **Delivered only** to require both. A retail price marked **Retail** still needs launch-price verification. Only **Best deals** requires the full set of qualifying checks.
 
 - Search by name, number or theme. Combine **30%+ off** and **201+ pieces** to use the default size and discount cutoffs. **My thresholds** applies both your percentage and dollar minimums. Use **Filters** for specific stores, themes, seller minimums and verified launch prices.
-- **Recommended** prioritizes qualifying offers, then the size and discount cutoffs above, then your savings thresholds, then higher true deal scores and larger savings. **Lowest price** picks the lowest known cost per set. Each sort and filter applies before grouping. Top picks excludes discounts of 70% or more, known buyer protection exclusions, flagged complaint patterns and known ratings below your minimums. Missing ratings can appear unless you select **Seller meets my minimums**. Use **Review queue** for flagged offers.
+- **Recommended** prioritizes qualifying offers, then the size and discount cutoffs above, then your savings thresholds, then deal quality, purchase confidence and larger savings. **Lowest price** picks the lowest known cost per set. Each sort and filter applies before grouping. Top picks excludes discounts of 70% or more, known buyer protection exclusions, flagged complaint patterns and known ratings below your minimums. Missing ratings can appear unless you select **Seller meets my minimums**. Use **Review queue** for flagged offers.
 - **Compare** or **Details** shows one matching offer per store. Choose a store for its seller checks, charges and prior 30-day low when available. The low uses local observations for the same set and condition across stores, comparing item prices and delivered totals separately. Choose **Verify this listing** to enter confirmed details.
 - The bookmark saves the set to **Watchlist**, where you can adjust alert targets. **Filters → Show set photos** controls catalog photos loaded by set number from Brickset. Check the seller’s own listing for condition.
+
+### Personalize the finder
+
+- **My collection** tracks sets, quantities and favorites on this device. Search by name or number, paste numbers, or preview a UTF-8 CSV with SetNumber and optional Quantity. Repeated rows add up. Importing replaces the quantity for matching sets and preserves other sets and favorites. You can also add individual sets from **Browse sets** or a deal’s details. **Export quantities** downloads just the numbers and counts.
+- **Unsure of a set number?** saves possible matches for later confirmation. A shared subject can guide recommendations while a match is pending. Only confirmed numbers count toward ownership, deal filters and alert exclusions.
+- **For you** ranks recommendations locally using similar themes, distinctive words, piece counts, retail prices and favorites. Some interests, including botanicals and retro gaming, span themes. Each result explains the connection. **More like** limits the comparison to selected sets. Choose discounted offers, matches for your startup filters or the full catalog. **Not for me** hides a suggestion until you restore it here. Owned and hidden sets stay out of recommendations.
+- **Watchlist** supports named lists. Create a list, add sets in **Edit watchlist**, or choose lists while editing a set’s targets. Each set has a single pair of targets across all lists. Removing a member or deleting a list keeps its watches and targets. **Remove from watchlist** removes the watch from all lists. Change your alert selection before deleting its list.
+- In **Deals → Filters**, select a list, toggle **Hide owned sets**, or set independent score minimums. **Saved searches → Use current filters at startup** saves your local starting view. **Reset** clears the limits and keeps owned sets hidden by default. **Restore startup filters** brings back the saved starting view. A deleted list in a saved search matches nothing until you change the filter.
 
 ### Try a shipping and fee estimate
 
@@ -35,7 +43,7 @@ Enter **Missing charges ($)** on Top picks to see which offers stay below retail
 
 - Select **Filters → At tracked low** to find prices that match or beat the lowest price observed on this Mac over the last 30 days. The badge requires at least two separate calendar dates of observations. It shows how many dates were tracked. Item prices and delivered totals have separate histories for each condition. Item lows exclude separately quoted charges and can change at checkout.
 - Open **Compare** or **Details** and expand the price history to see the lowest recorded price by date across stores. The chart only includes dates with observations. You can save the tracked-low filter with your other search settings.
-- Use the crossed-out eye on a card to hide the set for seven days, until you restore it, or until a comparable price drops. The last option uses the lowest known cost for the same set, condition and shipping and fee coverage across all eligible picks, including stores outside your filters. The next time you view Deals, a strictly lower comparable offer brings the set back. Open **Hidden** to restore a set anytime. Hiding affects Top picks and saved search results. Your watchlist, alerts, history and other listing views stay intact.
+- Use the crossed-out eye on a card to hide the set for seven days, until you restore it, or until a comparable price drops. The last option uses the lowest known cost for the same set, condition and shipping and fee coverage across all eligible picks, including stores outside your filters. The next time you view Deals, a strictly lower comparable offer brings the set back. Open **Hidden** to restore a set anytime. Hiding affects Top picks, For you and saved search results. Your watchlist, alerts, history and other listing views stay intact.
 - **CSV** downloads one row per visible set in display order, including the current visit filter. Blank charges mean unknown and zero means a quoted zero. The file includes the store, price comparison, verification status, seller information and listing link. Check times are in UTC.
 
 ### Store comparisons and saved searches
@@ -124,18 +132,20 @@ The app checks up to eight due histories per refresh. Lookups send public set nu
 - Each site contributes one equally weighted average. Direct Brickset ratings take priority over syndicated Brickset scores. A set can have a single source. **Unrated** means no numeric fan score is cached.
 - A full price refresh checks one due Brickset year and up to four due Brick Insights sets, prioritizing watches and current offers. **Settings → Fan ratings → Refresh fan ratings** checks up to ten due years and twelve sets. **Check fan reviews** checks an individual set through Brick Insights. These lookups send release years to Brickset and set numbers to Brick Insights. The local cache refreshes after seven days for Brickset and four weeks for Brick Insights. Failed requests preserve previous scores.
 
-### True deal score and seller reliability
+### Deal quality and purchase confidence
 
-Sort by **True deal score**, filter on **Minimum true deal score**, or open a card to inspect the point breakdown. A score measures the evidence for a good price. Review flags take precedence. All known mandatory charges count toward the price. Missing factors contribute zero points. An incomplete quote has low confidence.
+You can filter or sort by either score. Open **Details** or **Compare** for a breakdown. A starting screen of 35+ quality, 30%+ discount and 4+ fan stars excludes unrated sets. It can still surface low-confidence leads. Check shipping, fees, condition and the seller before buying.
 
-| Factor | Points | How it works |
+**Deal quality** divides the points earned by the maximum available for the price comparisons, scaled to 100. Missing comparisons are omitted. If retail is the only data point, a 30% discount earns 18 of 30 points, or 60/100. Known charges and reported US shipping estimates count.
+
+| Price comparison | Maximum | How it works |
 | --- | ---: | --- |
-| Retail discount | 30 | Full credit at 50% off. Unverified launch prices receive 65% of the usual points. |
-| Market comparison | 20 | Full credit at 30% below the median of at least ten comparable sales. Without those sales, savings of 20% against the historical eBay median daily low, or the lowest eligible rival store when history is unavailable, earn up to 10 points. Rivals must match condition and known charge coverage. |
-| Seller | 20 | Positive percentage and feedback volume relative to your minimums. Missing evidence and flagged sellers earn zero. |
+| Retail discount | 30 | Full credit at 50% off. Check provisional launch prices. |
+| Market comparison | 20 | Full credit at 30% below the median of at least ten comparable sales. If unavailable, the median daily eBay low or a comparable rival offer carries up to 10 points at 20% below that price. |
 | Prior low | 15 | Compares with the previous 180-day low for the same condition, using item prices when delivery is incomplete. |
-| Shipping and fees | 10 | Full credit for confirmed zero charges. No credit if either charge is unknown or combined charges reach 20% of item price. |
 | Theme value per piece | 5 | Compares cost per piece against the theme’s median retail cost per piece. |
+
+**Purchase confidence** measures available evidence out of 100. Seller evidence contributes up to 30, recent buyer comments 10, shipping and fee information 25, listing and condition 15, buyer protection 10 and verified MSRP 10. The official LEGO sale feed gets 20 seller points for the identified storefront. Missing evidence earns zero. A review flag limits the score to 49. Risky sellers, unavailable listings, auctions and known buyer protection exclusions cap it at 25. High starts at 75 and Medium at 50. These scores are heuristics. The existing qualification rules still apply separately.
 
 **Strong** requires your minimums, at least 99.5% positive feedback, a feedback score of 500 or more and at least ten recent buyer comments checked. **Meets minimums** confirms your numerical thresholds and a seller name. **Count only**, **LEGO direct** and **Unknown** do not establish feedback quality. **Complaint flags** and **Below minimum** exclude a seller from Top picks and alerts.
 
@@ -158,7 +168,7 @@ Sort by **True deal score**, filter on **Minimum true deal score**, or open a ca
 
 ### Smart alerts
 
-Open **Alerts → Smart alert rules**. The defaults are at least 201 pieces and 30% off. Change the minimum pieces, discount, dollar savings, deal score and fan stars. Optionally require watched sets, confirmed delivered totals, sellers meeting your minimums or fully qualifying Best deals. **Current matches** previews saved rules against recent offers without sending or resetting notifications.
+Open **Alerts → Smart alert rules**. The defaults are at least 201 pieces and 30% off. Change the minimum pieces, discount, dollar savings, deal quality, purchase confidence and fan stars. Owned sets are skipped by default. You can limit all alerts to one named list. Optionally require watched sets, confirmed delivered totals, sellers meeting your minimums or fully qualifying Best deals. **Current matches** previews saved rules against recent offers without sending or resetting notifications.
 
 - Watchlist targets narrow these rules. Missing charges never satisfy a delivered target. Every known charge counts toward the discount. The alert labels incomplete quotes and unverified MSRP.
 - A match can alert again after a further price drop (5% by default) or after an observed price above the limit returns to target. You can disable alerts for smaller price drops from a different seller on general catalog matches.

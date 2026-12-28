@@ -18,16 +18,18 @@ import plotly.graph_objects as go
 import streamlit as st
 from pydantic import ValidationError
 
+import collection
 import discovery
 import ebay_history
 import finder
+import personal
 import ratings
 import schedule
 import sources
 import tracker as t
 from deals import (
     BANDS,
-    SCORE_WEIGHTS,
+    CONFIDENCE_WEIGHTS,
     AlertRules,
     Market,
     Offer,
@@ -191,7 +193,7 @@ def show_result(item, o, r, b, origin, seen, cfg):
                 )
         with right:
             st.caption(r.grade)
-            st.write(f"**True deal {r.score}/100** · {r.confidence} confidence")
+            st.write(f"**Quality {r.score}/100** · Confidence {r.confidence_score}/100")
             if r.discount is not None:
                 st.subheader(f"{r.discount:.1f}% off")
             basis = "MSRP" if item.verified else "US retail · verify launch"
@@ -224,18 +226,8 @@ def show_result(item, o, r, b, origin, seen, cfg):
         st.caption(
             f"{origin} · {t.when(seen)}   |   {o.seller or 'Seller unknown'} · {rating} · {volume}   |   {review_label}"
         )
-        with st.expander("Deal score, price comparison and seller checks"):
-            st.write(
-                " · ".join(
-                    f"{label} {r.points[label]}/{weight}"
-                    if r.points[label] is not None
-                    else f"{label} unavailable"
-                    for label, weight in SCORE_WEIGHTS.items()
-                )
-            )
-            st.caption(
-                "Missing factors earn zero points. Prices exclude unknown charges. Review flags lower confidence."
-            )
+        with st.expander("Scores, price comparison and seller checks"):
+            score_details(r)
             if o.image and re.match(r"https://(?:[\w-]+\.)*ebayimg\.com/", o.image):
                 st.image(o.image, width=185)
             if b:
@@ -431,16 +423,33 @@ def rating_details(item, demo):
                 st.caption("No additional ratings. " + results.get("Brick Insights", ""))
 
 
+def score_details(r):
+    left, right = st.columns(2)
+    with left:
+        st.markdown(f"**Deal quality · {r.score}/100**")
+        for name, maximum in r.price_weights.items():
+            points = r.points[name]
+            label = "No data" if points is None else f"{points}/{maximum}"
+            st.progress(int(100 * (points or 0) / maximum), text=f"{name} · {label}")
+        st.caption(
+            "Only available price comparisons count. The score includes known charges and reported shipping estimates."
+        )
+    with right:
+        st.markdown(f"**Purchase confidence · {r.confidence_score}/100 · {r.confidence}**")
+        for name, maximum in CONFIDENCE_WEIGHTS.items():
+            points = r.evidence[name]
+            st.progress(int(100 * points / maximum), text=f"{name} · {points}/{maximum}")
+        st.caption(
+            "Missing evidence earns zero. Review flags cap confidence at 49, serious risks at 25. Check seller details and final costs."
+        )
+
+
 def explain_score(pick):
     r = pick.result
-    with st.expander(f"True deal score · {r.score}/100 · {r.confidence} confidence"):
-        st.caption(
-            "Unknown factors contribute zero. The score compares value and evidence. A high score alone cannot qualify a listing."
-        )
-        for name, maximum in SCORE_WEIGHTS.items():
-            points = r.points[name]
-            label = f"{points}/{maximum}" if points is not None else "No data"
-            st.progress(int(100 * (points or 0) / maximum), text=f"{name} · {label}")
+    with st.expander(
+        f"Deal quality · {r.score}/100 · Purchase confidence · {r.confidence_score}/100"
+    ):
+        score_details(r)
         if r.comparison_store == "eBay history":
             st.caption(
                 "Market comparison uses the median of daily eBay asking-price lows including estimated shipping. It earns up to 10 points."
@@ -452,11 +461,9 @@ def explain_score(pick):
         elif r.points["Market comparison"] is not None:
             st.caption("Market comparison uses the US sold median from at least 10 sales.")
         if not pick.item.verified:
-            st.caption("Unverified retail limits the retail discount to 65% of the usual points.")
+            st.caption("Confirm the launch MSRP before relying on the discount.")
         if pick.offer.total is None:
-            st.caption(
-                "The price includes known charges. Shipping and fees earn no points until both are known."
-            )
+            st.caption("The price includes known charges. Unknown charges can reduce your savings.")
 
 
 def ebay_details(pick, demo):
@@ -569,14 +576,14 @@ def finder_card(group, cfg, photos, visit):
           </div>
           <div class="pick-meta">{escape(item.theme)} · #{item.number} · {item.pieces:,} pcs{condition}</div>
           <div class="pick-name" title="{name}">{name}</div>
-          <div class="pick-line pick-details"><span class="pick-stars" title="Fan rating for the set">{fan_label(item)}</span><span class="pick-score" title="True deal score · {m.result.confidence} confidence">Deal {m.result.score}/100</span></div>
+          <div class="pick-line pick-details"><span class="pick-stars" title="Fan rating for the set">{fan_label(item)}</span><span class="pick-score" title="Deal quality">Quality {m.result.score}/100</span></div>
           <div class="pick-line"><strong>{money(m.display_cost)}</strong>
             <span class="pick-save">Save {money(m.display_savings)}</span></div>
           {estimate}
           <div class="pick-line pick-details"><b>{escape(offer.market)}</b>
             <span>{reference} {money(item.msrp)}</span></div>
           <div class="pick-details" title="Best other store for this condition with the same known charges, across all current picks">{escape(comparison_note(m))}</div>
-          <div class="pick-line pick-details"><span>Seller · {m.result.reliability}</span><span>{m.result.confidence} confidence</span></div>
+          <div class="pick-line pick-details"><span>Seller · {m.result.reliability}</span><span>Confidence {m.result.confidence_score}/100</span></div>
           <div class="pick-line pick-details" style="min-height:1.1rem">{history_tag}</div>
           <div class="pick-line pick-details"><span class="{"pick-good" if m.result.qualifies else "pick-check"}">{escape(status)}</span>
             <span>{t.when(m.seen)}</span></div>
@@ -606,7 +613,8 @@ def inspect_pick(group, cfg, demo, history, visit):
                 else f"{money(offer.us_shipping)} US est.",
                 "Fees": money(offer.fees),
                 "Condition": t.advertised_condition(offer, m.origin),
-                "Deal score": m.result.score,
+                "Deal quality": m.result.score,
+                "Purchase confidence": m.result.confidence_score,
                 "Reliability": m.result.reliability,
                 "Positive": f"{offer.positive}%" if offer.positive is not None else "Unknown",
                 "Source": t.price_source(offer, m.origin),
@@ -678,7 +686,7 @@ def inspect_pick(group, cfg, demo, history, visit):
             feedback += f" · {offer.feedback_count:,} feedback entries"
         st.text(feedback)
         st.caption(
-            f"{pick.result.grade} · {pick.result.score}/100 · {pick.result.confidence} confidence"
+            f"{pick.result.grade} · Quality {pick.result.score}/100 · Confidence {pick.result.confidence_score}/100"
         )
         checked = (
             f"{offer.comments_checked} recent buyer comments checked"
@@ -703,6 +711,8 @@ def inspect_pick(group, cfg, demo, history, visit):
     if offer.total is None:
         checkout_calculator(pick, cfg)
     if not demo:
+        with st.expander("My collection"), closing(t.connect()) as own_db:
+            personal.ownership_editor(own_db, n, "inspect")
         # Dialog reruns can outlive the main dashboard connection.
         with st.expander("Watch this set or edit price targets"), closing(t.connect()) as watch_db:
             watch_editor(watch_db, n, t.watchlist(watch_db).get(n), t.item_targets(watch_db).get(n))
@@ -758,6 +768,9 @@ def apply_search(filters):
         find_ebay_low=filters.ebay_low,
         find_tracked_low=filters.tracked_low,
         find_min_score=filters.min_score,
+        find_min_confidence=filters.min_confidence,
+        find_hide_owned=filters.hide_owned,
+        find_group=filters.group_id,
         find_min_stars=float(filters.min_stars),
     )
 
@@ -783,6 +796,12 @@ def search_library(slot, db, filters, quotes, cfg, watched, visit):
             "201+ pieces · 30%+ off retail · reported 98%+ sellers · at or below the prior eBay low including estimated shipping. Confirm seller and checkout costs."
         )
         st.divider()
+        if st.button("Use current filters at startup"):
+            finder.set_default(db, filters)
+            st.success("Startup filters saved.")
+        st.button(
+            "Restore startup filters", on_click=apply_search, args=(finder.default_filters(db),)
+        )
         with st.form("save_search"):
             name = st.text_input(
                 "Name this search", max_chars=60, placeholder="Star Wars under $100"
@@ -911,7 +930,7 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         "Sort by",
         finder.SORTS,
         key="find_sort",
-        help="Recommended puts qualifying offers first, then sets with 201+ pieces at least 30% off, then prices within your savings thresholds. Higher true deal scores break ties before discount size. Biggest store gap ranks the difference from the cheapest comparable offer at another store. Other sorts select each set’s best match for that sort.",
+        help="Recommended puts qualifying offers first, then sets with 201+ pieces at least 30% off, then prices within your savings thresholds. Deal quality and purchase confidence break ties before discount size. Biggest store gap ranks the difference from the cheapest comparable offer at another store. Other sorts select each set’s best match for that sort.",
     )
     quick, more, reset = st.columns([6, 1.3, 1], vertical_alignment="center")
     pills = quick.pills(
@@ -924,7 +943,8 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
     reset.button(
         "Reset",
         icon=":material/restart_alt:",
-        on_click=reset_finder,
+        on_click=apply_search,
+        args=(finder.Filters(),),
         key="clear_picks",
         type="tertiary",
     )
@@ -949,7 +969,16 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
             key="find_gap",
             help="Uses the lowest known price at another store across all picks with the same condition and charge coverage. Zero includes ties. Leave blank to include sets with only one store.",
         )
-        min_score = st.number_input("Minimum true deal score", 0, 100, key="find_min_score")
+        gid = None
+        hide = True
+        if not demo:
+            gid = personal.group_selector(db, "Watchlist filter", "find_group")
+            st.session_state.setdefault("find_hide_owned", True)
+            hide = st.checkbox("Hide owned sets", key="find_hide_owned")
+        min_confidence = st.number_input(
+            "Minimum purchase confidence", 0, 100, key="find_min_confidence"
+        )
+        min_score = st.number_input("Minimum deal quality", 0, 100, key="find_min_score")
         min_stars = st.number_input(
             "Minimum fan stars",
             0.0,
@@ -1013,6 +1042,9 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         ebay_low=ebay_low,
         tracked_low=tracked_low,
         min_score=min_score,
+        hide_owned=hide,
+        group_id=gid,
+        min_confidence=min_confidence,
         min_stars=D(str(min_stars)),
         sort=sort,
     )
@@ -1029,6 +1061,19 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
                 if active
             )
         )
+    limits = []
+    if min_score:
+        limits.append(f"Quality ≥ {min_score}")
+    if min_confidence:
+        limits.append(f"Confidence ≥ {min_confidence}")
+    if min_stars:
+        limits.append(f"Fan rating ≥ {min_stars:.1f} ★")
+    if gid:
+        limits.append("Watchlist · " + collection.groups(db).get(gid, "Removed"))
+    if hide and not demo and collection.owned(db):
+        limits.append("Owned sets hidden")
+    if limits:
+        st.text("   ·   ".join(limits))
     groups = finder.shortlist(quotes, cfg, filters, watched)
     if not groups:
         if not quotes and hidden:
@@ -1124,6 +1169,10 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
 def dashboard(db, items, cfg, entries, watched, demo):
     now = int(time())
     quotes = list(finder.offers(entries, now, cfg))
+    if not demo:
+        collection.annotate(db, quotes)
+        if "find_sort" not in st.session_state:
+            apply_search(finder.default_filters(db))
     hidden = {} if demo else finder.hidden_sets(db, quotes, now)
     allowance = cents(st.session_state.get("find_allowance", 0) or 0)
     visible = [m.with_allowance(allowance) for m in quotes if m.item.number not in hidden]
@@ -1230,7 +1279,7 @@ def dashboard(db, items, cfg, entries, watched, demo):
     query = left.text_input("Search by set name or number", placeholder="Try 10316 or Rivendell")
     orders = {
         "Deal quality": None,
-        "Highest deal score": lambda e: -e[2].score,
+        "Highest deal quality": lambda e: -e[2].score,
         "Lowest item price": lambda e: e[1].price,
         "Lowest delivered": lambda e: e[1].total or D("Infinity"),
         "Biggest discount": lambda e: -(e[2].discount if e[2].discount is not None else -9999),
@@ -1379,7 +1428,7 @@ def explore(db, items, cfg, demo):
             default=["Sealed", "Unconfirmed new"],
         )
         saved = b.number_input("Minimum savings ($)", 0, value=0)
-        score = c.number_input("Minimum deal score", 0, 100, value=0)
+        score = c.number_input("Minimum deal quality", 0, 100, value=0)
         verified = c.checkbox("Verified launch MSRP only")
         free = c.checkbox("Free shipping only")
         qualified = c.checkbox("Meets my deal settings")
@@ -1471,8 +1520,8 @@ def explore(db, items, cfg, demo):
             "Year": m.item.year,
             "Age": m.item.min_age,
             "Condition": t.advertised_condition(m.offer, m.origin),
-            "True deal score": m.result.score,
-            "Confidence": m.result.confidence,
+            "Deal quality": m.result.score,
+            "Purchase confidence": m.result.confidence_score,
             "Status": m.result.grade,
             "As of": t.when(m.seen),
         }
@@ -1643,7 +1692,7 @@ def checker(db, items, cfg):
             )
             st.success(
                 f"{result.grade} · {money(offer.total)} delivered · savings {money(result.saved)} · "
-                f"{result.score}/100 · {result.confidence} confidence"
+                f"Quality {result.score}/100 · Confidence {result.confidence_score}/100"
             )
             if result.reasons:
                 st.warning(" • ".join(result.reasons))
@@ -1829,6 +1878,8 @@ def browse(db, items, watched, demo):
     if demo:
         return
     st.button("Compare stores", on_click=open_comparison, args=(n,))
+    with st.expander("My collection"):
+        personal.ownership_editor(db, n, "browse")
     watch_editor(db, n, watched.get(n), t.item_targets(db).get(n))
 
 
@@ -1843,12 +1894,28 @@ def watch_status(check):
 
 
 def show_watchlist(db, items, cfg, watched):
+    selected = personal.manage_lists(db, items, cfg.alerts)
+    if selected is not None:
+        watched = {n: v for n, v in watched.items() if n in selected}
+        if not watched:
+            st.info("Add sets in Edit watchlist.")
+            return
     if not watched:
         st.info("Save a set with the bookmark on a deal card or add a price target in Browse sets.")
         return
     item_goals = t.item_targets(db)
     now = int(time())
     checks = t.watch_progress(t.listings(db, cfg, now), watched, item_goals, now, cfg.alerts)
+    owned = collection.owned(db)
+    scope = collection.members(db, cfg.alerts.group_id) if cfg.alerts.group_id else None
+    for n, check in checks.items():
+        extra = []
+        if n in owned and cfg.alerts.skip_owned:
+            extra.append("Owned · alerts skipped")
+        if scope is not None and n not in scope:
+            extra.append("Outside your alert watchlist")
+        if extra:
+            checks[n] = replace(check, blockers=check.blockers + tuple(extra))
     labels = {n: watch_status(checks.get(n)) for n in watched}
     modes = ["All", "Matches now", "Price drop needed", "Check rules", "No recent offer"]
     counts = {mode: list(labels.values()).count(mode) for mode in modes}
@@ -1886,7 +1953,9 @@ def show_watchlist(db, items, cfg, watched):
                     st.text(
                         f"{o.market} · {t.advertised_condition(o, check.origin)} · {t.when(check.seen)}"
                     )
-                    st.caption(f"Deal {check.result.score}/100 · Seller {check.result.reliability}")
+                    st.caption(
+                        f"Quality {check.result.score}/100 · Confidence {check.result.confidence_score}/100 · Seller {check.result.reliability}"
+                    )
             with price:
                 if check:
                     basis = (
@@ -1948,6 +2017,7 @@ def watch_editor(db, n, goal, item_goal):
         value=float(item_goal) if item_goal else None,
         key="item_target" + n,
     )
+    ids = personal.membership_editor(db, n)
     rules = t.settings(db).alerts
     st.caption(
         f"Alerts require {rules.min_pieces}+ pieces and at least {rules.min_off:g}% off. "
@@ -1955,6 +2025,7 @@ def watch_editor(db, n, goal, item_goal):
     )
     if st.button("Save to watchlist", type="primary", key="save_watch" + n):
         t.save_watch(db, n, target, item_target)
+        collection.assign(db, n, ids)
         st.session_state["watch_saved"] = n
         st.rerun()
     if st.session_state.get("watch_saved") == n:
@@ -2138,10 +2209,15 @@ def alert_controls(db, cfg):
         pieces = a.number_input("Minimum pieces", 1, value=rules.min_pieces)
         percent = b.number_input("Minimum off (%)", 0.0, 100.0, float(rules.min_off))
         savings = c.number_input("Minimum savings ($)", 0.0, value=float(rules.savings))
-        score = a.number_input("Minimum true deal score", 0, 100, rules.min_score)
+        score = a.number_input("Minimum deal quality", 0, 100, rules.min_score)
         stars = b.number_input("Minimum fan stars", 0.0, 5.0, float(rules.min_stars), step=0.1)
         repeat = c.number_input(
             "Repeat after drop (%)", 0.1, 100.0, float(rules.repeat_drop), step=0.5
+        )
+        confidence = a.number_input("Minimum purchase confidence", 0, 100, rules.min_confidence)
+        skip_owned = b.checkbox("Skip owned sets", rules.skip_owned)
+        gid = personal.group_selector(
+            db, "Limit alerts to a watchlist", "alert_group", rules.group_id
         )
         watched = a.checkbox("Watchlist only", rules.watched_only)
         delivered = b.checkbox("Delivered prices only", rules.delivered_only)
@@ -2162,6 +2238,9 @@ def alert_controls(db, cfg):
                 min_off=percent,
                 savings=savings,
                 min_score=score,
+                min_confidence=confidence,
+                skip_owned=skip_owned,
+                group_id=gid,
                 min_stars=stars,
                 repeat_drop=repeat,
                 watched_only=watched,
@@ -2188,7 +2267,8 @@ def alert_controls(db, cfg):
                         "Delivery": "Confirmed"
                         if o.total is not None
                         else ("US estimate" if o.us_shipping is not None else "Check charges"),
-                        "Deal score": r.score,
+                        "Deal quality": r.score,
+                        "Purchase confidence": r.confidence_score,
                         "Fan stars": fan_label(i),
                         "Seller": r.reliability,
                         "Offer": o.url,
@@ -2341,10 +2421,140 @@ def configure(db, cfg, items):
             st.caption(f"{site} · {info}")
 
 
+def for_you(db, items, cfg, watched):
+    profile = collection.owned(db)
+    pending = collection.pending(db)
+    if not profile and not pending:
+        st.info("Add your first set to get suggestions based on what you build.")
+        st.button("Add owned sets", on_click=personal.navigate, args=("My collection",))
+        return
+    st.caption(
+        "Suggestions use your sets, favorites, themes, subjects, piece counts and retail prices. A close match describes your interests. Check the price and seller separately."
+    )
+    if pending:
+        st.button(
+            f"Confirm set numbers in My collection ({len(pending)})",
+            on_click=personal.navigate,
+            args=("My collection",),
+        )
+    dismissed = collection.dismissed(db)
+    if dismissed:
+        with st.expander(f"Not for me · {len(dismissed)}"):
+            n = st.selectbox(
+                "Restore a suggestion", sorted(dismissed), format_func=lambda n: label(items, n)
+            )
+            if st.button("Restore suggestion"):
+                collection.dismiss(db, n, False)
+                st.rerun()
+    a, b, c = st.columns([2, 2, 1])
+    seeds = a.multiselect(
+        "More like",
+        list(profile),
+        format_func=lambda n: label(items, n),
+        placeholder="All owned sets",
+    )
+    mode = b.selectbox("Show", ["Discounted sets", "Matches my startup filters", "Full catalog"])
+    budget = c.number_input(
+        "Max retail ($)" if mode == "Full catalog" else "Max price ($)",
+        0.01,
+        value=None,
+        placeholder="Any",
+    )
+    hide_watch = st.checkbox("Skip sets already watched")
+    now = int(time())
+    quotes = list(finder.offers(t.listings(db, cfg, now), now, cfg))
+    hidden = finder.hidden_sets(db, quotes, now)
+    excluded = dismissed | profile.keys() | hidden.keys()
+    if hide_watch:
+        excluded.update(watched)
+    suggestions = collection.recommend(
+        items,
+        {n: profile[n] for n in seeds} if seeds else profile,
+        excluded,
+        None if seeds else pending,
+    )
+    if mode == "Full catalog":
+        matches = [
+            s for s in suggestions if budget is None or items[s.number].msrp <= D(str(budget))
+        ]
+        if matches:
+            st.caption(
+                f"{len(matches):,} suggestions ranked by similarity. Catalog retail prices may differ from current offers."
+            )
+            st.dataframe(
+                [
+                    {
+                        "Set": label(items, s.number),
+                        "Theme": items[s.number].theme,
+                        "Pieces": items[s.number].pieces,
+                        "Retail": float(items[s.number].msrp),
+                        "Rating": fan_label(items[s.number]),
+                        "Why": s.reason,
+                    }
+                    for s in matches
+                ],
+                hide_index=True,
+                width="stretch",
+                column_config={"Retail": st.column_config.NumberColumn(format="$%.2f")},
+            )
+            n = st.selectbox(
+                "Explore a suggestion",
+                [s.number for s in matches],
+                format_func=lambda n: label(items, n),
+            )
+            st.caption(next(s.reason for s in matches if s.number == n))
+            st.button("Compare stores", on_click=open_comparison, args=(n,))
+            watch_editor(db, n, watched.get(n), t.item_targets(db).get(n))
+            if st.button("Not for me"):
+                collection.dismiss(db, n)
+                st.rerun()
+            return
+    else:
+        filters = (
+            finder.default_filters(db) if mode == "Matches my startup filters" else finder.Filters()
+        )
+        if budget is not None:
+            filters = replace(filters, budget=min(D(str(budget)), filters.budget or D(str(budget))))
+        collection.annotate(db, quotes)
+        finder.attach_history(db, quotes, now)
+        groups = finder.shortlist(quotes, cfg, filters, watched)
+        cards = {g[0].item.number: g for g in groups}
+        matches = [s for s in suggestions if s.number in cards]
+        if matches:
+            st.caption(
+                f"{len(matches):,} discounted matches ranked by similarity · known costs before tax. Verify missing charges."
+            )
+            photos = st.checkbox("Show set photos", True, key="rec_photos")
+            for offset in range(0, len(matches), 3):
+                for col, s in zip(st.columns(3), matches[offset : offset + 3]):
+                    n = s.number
+                    group = cards[n]
+                    with col.container(border=True):
+                        finder_card(group, cfg, photos, None)
+                        st.caption(s.reason)
+                        with st.container(horizontal=True, gap="xsmall"):
+                            if st.button("Details", key="rec_detail" + n):
+                                inspect_pick(
+                                    group, cfg, False, finder.previous_lows(db, group), None
+                                )
+                            if st.button(
+                                "Watching" if n in watched else "Watch",
+                                key="rec_watch" + n,
+                                disabled=n in watched,
+                            ):
+                                t.save_watch(db, n, None, None)
+                                st.rerun()
+                            if st.button("Not for me", key="dismiss" + n):
+                                collection.dismiss(db, n)
+                                st.rerun()
+            return
+    st.info("No matches here. Try Full catalog, clear the price limit or select other owned sets.")
+
+
 def main():
     with st.sidebar:
         st.markdown("### 🧱 LEGO Deal Finder")
-        demo = st.toggle("Explore demo", key="demo")
+        demo = st.toggle("Explore demo", key="demo", on_change=reset_finder)
         choices = [
             "Deals",
             "Explore discounts",
@@ -2352,6 +2562,8 @@ def main():
             "Watchlist",
             "Price history",
             "Compare stores",
+            "For you",
+            "My collection",
             "Alerts",
             "Settings",
             "Check a listing",
@@ -2432,6 +2644,10 @@ def main():
             history(db, items)
         elif page == "Compare stores":
             compare_stores(db, items, cfg, demo)
+        elif page == "My collection":
+            personal.show_collection(db, items)
+        elif page == "For you":
+            for_you(db, items, cfg, watched)
         elif page == "Alerts":
             alert_controls(db, cfg)
             rows = db.execute("SELECT * FROM notices ORDER BY id DESC LIMIT 100").fetchall()

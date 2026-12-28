@@ -19,6 +19,7 @@ import httpx
 from dotenv import load_dotenv
 from pydantic import TypeAdapter
 
+import collection
 import discovery
 import ebay_history
 import ratings
@@ -49,6 +50,7 @@ def connect(path=None):
         path = HOME / "deals.sqlite"
     db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
+    collection.setup(db)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS ebay_history(number TEXT PRIMARY KEY, checked INTEGER, points TEXT);
     CREATE TABLE IF NOT EXISTS fan_cache(provider TEXT, scope TEXT, checked INTEGER, payload TEXT,
@@ -182,6 +184,7 @@ def save_watch(db, number, delivered, item_price):
 
 def remove_watch(db, number):
     with db:
+        db.execute("DELETE FROM list_members WHERE number=?", (number,))
         db.execute("DELETE FROM watch WHERE number=?", (number,))
         db.execute("DELETE FROM item_watch WHERE number=?", (number,))
         db.execute("DELETE FROM target_hits WHERE number=? AND basis!='catalog'", (number,))
@@ -280,6 +283,7 @@ def listings(db, cfg, stamp=None):
         # The official sale feed verifies the storefront, but supplies no buyer feedback.
         if origin == "LEGO US Sale" and o.market == "LEGO" and r.reliability == "Unknown":
             r.reliability = "LEGO direct"
+            r.evidence["Seller evidence"] = 20
         result.append((item, o, r, b, origin, seen))
     # Completed sales have priority. Asking prices can supply up to half the market points.
     for entry, alternative, store in comparable_prices(result, stamp, cfg):
@@ -545,8 +549,10 @@ def alert_checks(entries, watched, item_limits, stamp, rules, *, preview):
             )
         if rules.qualified_only and not result.qualifies:
             blockers.append("Outside Best deals")
+        if result.confidence_score < rules.min_confidence:
+            blockers.append(f"Purchase confidence below {rules.min_confidence}")
         if result.score < rules.min_score:
-            blockers.append(f"Deal score below {rules.min_score}")
+            blockers.append(f"Deal quality below {rules.min_score}")
         if (item.stars or 0) < rules.min_stars:
             blockers.append(
                 f"Fan rating below {rules.min_stars:g}" if item.stars else "Fan rating missing"
@@ -602,10 +608,25 @@ def watch_progress(entries, watched, item_limits, stamp, rules):
     return best
 
 
+def alert_scope(db, entries, rules):
+    owned = collection.owned(db) if rules.skip_owned else {}
+    selected = collection.members(db, rules.group_id) if rules.group_id else None
+    return [
+        entry
+        for entry in entries
+        if entry[0].number not in owned and (selected is None or entry[0].number in selected)
+    ]
+
+
 def alert_preview(db, cfg, stamp):
     """Preview matching cached listings without rearming or recording any alert."""
     matches = best_target_prices(
-        listings(db, cfg, stamp), watchlist(db), item_targets(db), stamp, cfg.alerts, preview=True
+        alert_scope(db, listings(db, cfg, stamp), cfg.alerts),
+        watchlist(db),
+        item_targets(db),
+        stamp,
+        cfg.alerts,
+        preview=True,
     )
     unique = {}
     for rank, _, item, offer, result, origin in matches.values():
@@ -617,7 +638,9 @@ def alert_preview(db, cfg, stamp):
 def notify(db, entries, watched, stamp):
     messages = []
     rules = settings(db).alerts
-    best = best_target_prices(entries, watched, item_targets(db), stamp, rules)
+    best = best_target_prices(
+        alert_scope(db, entries, rules), watched, item_targets(db), stamp, rules
+    )
     alerted = set()
     for key, (rank, limit, item, offer, result, origin) in best.items():
         missed, price, _ = rank
@@ -669,7 +692,7 @@ def notify(db, entries, watched, stamp):
             summary += f" via {origin}"
         if limit:
             summary += f" · {key[2]} target ${limit:.2f}"
-        summary += f" · Deal {result.score}/100 · Seller {result.reliability}"
+        summary += f" · Quality {result.score}/100 · Confidence {result.confidence_score}/100 · Seller {result.reliability}"
         if result.at_ebay_low:
             summary += f" · At or below prior eBay low (${result.ebay_low:.2f} over {result.ebay_days} days tracked)"
         if item.stars:
