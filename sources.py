@@ -33,6 +33,7 @@ KEYS = {
     "BrickPicker": ["BRICKPICKER_KEY"],
     "r/legodeal": ["REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET", "REDDIT_USERNAME"],
     "BrickFact": [],
+    "Brick Insights": [],
     "BrickDiscounts": [],
     "Slickdeals": [],
     "BrickEconomy": ["BRICKECONOMY_KEY"],
@@ -112,16 +113,22 @@ def message(exc):
     return "Unexpected or incomplete provider response"
 
 
-def brickset(client, year, theme=""):
+def brickset_rows(client, year, theme="", *, extended=True):
     page_size = 500
     page = 1
     while True:
-        params = {"year": str(year), "pageNumber": page, "pageSize": page_size, "extendedData": 1}
+        params = {
+            "year": str(year),
+            "pageNumber": page,
+            "pageSize": page_size,
+            "extendedData": int(extended),
+        }
         if theme:
             params["theme"] = theme
         body = unpack(
             client.post(
                 "https://brickset.com/api/v3.asmx/getSets",
+                timeout=45,
                 data={
                     "apiKey": os.environ["BRICKSET_KEY"],
                     "userHash": "",
@@ -131,37 +138,44 @@ def brickset(client, year, theme=""):
         )
         if body.get("status") != "success":
             raise ValueError()
-        for raw in body["sets"]:
-            r = {k.lower(): v for k, v in raw.items()}
-            price = ((r.get("legocom") or {}).get("US") or {}).get("retailPrice")
-            if (
-                not price
-                or D(str(price)) <= 0
-                or int(r.get("pieces") or 0) < 1
-                or not re.fullmatch(r"\d{3,7}", r.get("number") or "")
-                or r.get("released") is False
-                or not r.get("name")
-            ):
-                continue
-            variant = int(r.get("numbervariant", 1))
-            if not 1 <= variant <= 99:
-                continue
-            yield Set(
-                number=r["number"] + (f"-{variant}" if variant != 1 else ""),
-                name=r["name"],
-                theme=r["theme"],
-                year=r["year"],
-                pieces=r["pieces"],
-                min_age=(r.get("agerange") or {}).get("min") or None,
-                msrp=price,
-                verified=False,
-                source=f"https://brickset.com/sets/{r['number']}-{variant}",
-            )
-        if page * page_size >= body["matches"] or not body["sets"]:
+        expected = min(page_size, body["matches"] - (page - 1) * page_size)
+        if len(body["sets"]) != expected:
+            raise ValueError("Incomplete Brickset page")
+        yield from body["sets"]
+        if page * page_size >= body["matches"]:
             break
         page += 1
         if page > 50:
             raise ValueError()
+
+
+def brickset(client, year, theme=""):
+    for raw in brickset_rows(client, year, theme):
+        r = {k.lower(): v for k, v in raw.items()}
+        price = ((r.get("legocom") or {}).get("US") or {}).get("retailPrice")
+        if (
+            not price
+            or D(str(price)) <= 0
+            or int(r.get("pieces") or 0) < 1
+            or not re.fullmatch(r"\d{3,7}", r.get("number") or "")
+            or r.get("released") is False
+            or not r.get("name")
+        ):
+            continue
+        variant = int(r.get("numbervariant", 1))
+        if not 1 <= variant <= 99:
+            continue
+        yield Set(
+            number=r["number"] + (f"-{variant}" if variant != 1 else ""),
+            name=r["name"],
+            theme=r["theme"],
+            year=r["year"],
+            pieces=r["pieces"],
+            min_age=(r.get("agerange") or {}).get("min") or None,
+            msrp=price,
+            verified=False,
+            source=f"https://brickset.com/sets/{r['number']}-{variant}",
+        )
 
 
 def economy(client, item):

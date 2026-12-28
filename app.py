@@ -18,10 +18,11 @@ import streamlit as st
 from pydantic import ValidationError
 
 import finder
+import ratings
 import schedule
 import sources
 import tracker as t
-from deals import BANDS, SCORE_WEIGHTS, Market, Offer, Set, Settings, Tier, complaints
+from deals import BANDS, SCORE_WEIGHTS, AlertRules, Market, Offer, Set, Settings, Tier, complaints
 from sample import preview
 
 st.set_page_config(page_title="LEGO Deal Finder", page_icon="🧱", layout="wide")
@@ -46,6 +47,8 @@ h1,h2,h3{letter-spacing:-.035em}
 .pick-name{font-size:1.13rem;line-height:1.22;font-weight:700;letter-spacing:-.02em;margin:5px 0 7px;height:2.48em;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
 .pick-line{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap}
 .pick strong{color:#10293A;font-size:1.48rem;letter-spacing:-.04em}
+.pick-stars{color:#895709;font-weight:700}
+.pick-score{font-weight:700;color:#145448}
 .pick-save,.pick-good{font-weight:650;color:#006354}
 .pick-details{color:#516674;font-size:.81rem;margin-top:4px}
 .pick-details b{color:#10293A}
@@ -139,6 +142,7 @@ def show_result(item, o, r, b, origin, seen, cfg):
                 f"{item.theme.upper()}   /   {item.number}   ·   {o.market}   ·   {condition}"
             )
             st.subheader(item.name)
+            st.caption(f"{fan_label(item)} · Seller {r.reliability}")
             if o.condition == "Unconfirmed new":
                 st.text(f"Reported by {t.price_source(o, origin)}")
             else:
@@ -155,9 +159,13 @@ def show_result(item, o, r, b, origin, seen, cfg):
             )
         with m:
             if o.total is None:
-                st.caption("Reported price" if o.condition == "Unconfirmed new" else "Item price")
-                st.subheader(money(o.price))
-                st.caption(shipping_note(item, o.price, cfg))
+                st.caption(
+                    "Known cost"
+                    if o.known_cost > o.price
+                    else ("Reported price" if o.condition == "Unconfirmed new" else "Item price")
+                )
+                st.subheader(money(o.known_cost))
+                st.caption(shipping_note(item, o.known_cost, cfg))
             else:
                 st.caption("Delivered · pre-tax")
                 st.subheader(money(o.total))
@@ -166,7 +174,7 @@ def show_result(item, o, r, b, origin, seen, cfg):
                 )
         with right:
             st.caption(r.grade)
-            st.write(f"**{r.score}/100** · {r.confidence} confidence")
+            st.write(f"**True deal {r.score}/100** · {r.confidence} confidence")
             if r.discount is not None:
                 st.subheader(f"{r.discount:.1f}% off")
             basis = "MSRP" if item.verified else "US retail · verify launch"
@@ -369,6 +377,67 @@ def hidden_controls(slot, db, items, hidden):
             st.rerun()
 
 
+def fan_label(item):
+    if item.stars is None:
+        return "☆ Unrated"
+    return f"★ {item.stars:.1f}/5"
+
+
+def rating_details(item, demo):
+    with st.expander(f"Fan ratings · {fan_label(item)}"):
+        st.caption(
+            "Each fan site contributes one score. Set ratings are separate from offer prices and seller reliability."
+        )
+        for rating in item.ratings:
+            count = f" · {rating.votes:,} votes" if rating.votes else " · via Brick Insights"
+            st.markdown(
+                f"[{rating.site}]({rating.url}) · ★ {rating.stars:.1f}/5{count} · {t.when(rating.checked)}"
+            )
+        if not item.ratings:
+            st.caption("No numeric fan rating cached yet.")
+        if not demo and st.button(
+            "Check fan reviews",
+            key="fan_check_" + item.number,
+            help="Look for individual fan site scores via Brick Insights. Results are cached for four weeks.",
+        ):
+            with (
+                closing(t.connect()) as db,
+                httpx.Client(headers={"User-Agent": "PersonalLEGODealFinder/1.0"}) as client,
+            ):
+                results = ratings.refresh(
+                    db, client, [item], int(time()), year_limit=0, review_limit=1
+                )
+                latest = t.catalog(db)[item.number]
+            if latest.ratings != item.ratings:
+                st.rerun()
+            else:
+                st.caption("No additional ratings. " + results.get("Brick Insights", ""))
+
+
+def explain_score(pick):
+    r = pick.result
+    with st.expander(f"True deal score · {r.score}/100 · {r.confidence} confidence"):
+        st.caption(
+            "Unknown factors contribute zero. The score compares value and evidence. A high score alone cannot qualify a listing."
+        )
+        for name, maximum in SCORE_WEIGHTS.items():
+            points = r.points[name]
+            label = f"{points}/{maximum}" if points is not None else "No data"
+            st.progress(int(100 * (points or 0) / maximum), text=f"{name} · {label}")
+        if r.comparison_store:
+            st.caption(
+                f"Using {r.comparison_store} as the comparable asking price. Store comparisons earn at most 10 market points."
+            )
+        elif r.points["Market comparison"] is not None:
+            st.caption("Market comparison uses the US sold median from at least 10 sales.")
+        if not pick.item.verified:
+            st.caption("Unverified retail limits the retail discount to 65% of the usual points.")
+        if pick.offer.total is None:
+            st.caption(
+                "The price includes known charges. Shipping and fees earn no points until both are known."
+            )
+
+
 def finder_card(group, cfg, photos, visit):
     m = group[0]
     item, offer = m.item, m.offer
@@ -406,11 +475,13 @@ def finder_card(group, cfg, photos, visit):
           </div>
           <div class="pick-meta">{escape(item.theme)} · #{item.number} · {item.pieces:,} pcs{condition}</div>
           <div class="pick-name" title="{name}">{name}</div>
+          <div class="pick-line pick-details"><span class="pick-stars" title="Fan rating for the set">{fan_label(item)}</span><span class="pick-score" title="True deal score · {m.result.confidence} confidence">Deal {m.result.score}/100</span></div>
           <div class="pick-line"><strong>{money(m.price)}</strong>
             <span class="pick-save">Save {money(m.saved)}</span></div>
           <div class="pick-line pick-details"><b>{escape(offer.market)}</b>
             <span>{reference} {money(item.msrp)}</span></div>
           <div class="pick-details" title="Best other store for this condition with the same known charges, across all current picks">{escape(comparison_note(m))}</div>
+          <div class="pick-line pick-details"><span>Seller · {m.result.reliability}</span><span>{m.result.confidence} confidence</span></div>
           <div class="pick-line pick-details" style="min-height:1.1rem">{history_tag}</div>
           <div class="pick-line pick-details"><span class="{"pick-good" if m.result.qualifies else "pick-check"}">{escape(status)}</span>
             <span>{t.when(m.seen)}</span></div>
@@ -436,6 +507,8 @@ def inspect_pick(group, cfg, demo, history, visit):
                 "Shipping": money(offer.shipping),
                 "Fees": money(offer.fees),
                 "Condition": t.advertised_condition(offer, m.origin),
+                "Deal score": m.result.score,
+                "Reliability": m.result.reliability,
                 "Positive": f"{offer.positive}%" if offer.positive is not None else "Unknown",
                 "Source": t.price_source(offer, m.origin),
                 "Checked": t.when(m.seen),
@@ -475,7 +548,8 @@ def inspect_pick(group, cfg, demo, history, visit):
             basis = "delivered" if offer.total is not None else "item"
             st.caption(f"Previous 30-day {basis} low {money(low)} · {offer.condition}")
     with right:
-        st.text(offer.seller or "Seller unknown")
+        direct = pick.result.reliability == "LEGO direct"
+        st.text(offer.seller or ("LEGO US" if direct else "Seller unknown"))
         feedback = (
             f"{offer.positive}% positive"
             if offer.positive is not None
@@ -489,6 +563,24 @@ def inspect_pick(group, cfg, demo, history, visit):
         st.caption(
             f"{pick.result.grade} · {pick.result.score}/100 · {pick.result.confidence} confidence"
         )
+        checked = (
+            f"{offer.comments_checked} recent buyer comments checked"
+            if offer.comments_checked is not None
+            else "No recent comment data"
+        )
+        st.caption(f"Seller reliability · {pick.result.reliability} · {checked}")
+        if not pick.result.reliable:
+            st.caption(
+                "Official LEGO sale listing. No feedback score supplied."
+                if direct
+                else f"Verify the seller at checkout. Your minimums are {cfg.positive}% positive and a feedback score of {cfg.feedback:,}. A review count alone cannot meet them."
+            )
+        else:
+            st.caption(
+                "Strong requires at least 99.5% positive, 500 feedback and 10 recent buyer comments checked, plus your seller minimums."
+            )
+    explain_score(pick)
+    rating_details(item, demo)
     price_timeline(pick)
     if offer.total is None:
         checkout_calculator(pick, cfg)
@@ -543,6 +635,8 @@ def apply_search(filters):
         find_verified=filters.verified,
         find_seller=filters.trusted,
         find_tracked_low=filters.tracked_low,
+        find_min_score=filters.min_score,
+        find_min_stars=float(filters.min_stars),
     )
 
 
@@ -645,7 +739,7 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         "Sort by",
         finder.SORTS,
         key="find_sort",
-        help="Recommended puts qualifying offers first, then sets with 201+ pieces at least 30% off, then prices within your savings thresholds. Biggest store gap ranks the difference from the cheapest comparable offer at another store. Other sorts select each set’s best match for that sort.",
+        help="Recommended puts qualifying offers first, then sets with 201+ pieces at least 30% off, then prices within your savings thresholds. Higher true deal scores break ties before discount size. Biggest store gap ranks the difference from the cheapest comparable offer at another store. Other sorts select each set’s best match for that sort.",
     )
     quick, more, reset = st.columns([6, 1.3, 1], vertical_alignment="center")
     pills = quick.pills(
@@ -683,6 +777,15 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
             key="find_gap",
             help="Uses the lowest known price at another store across all picks with the same condition and charge coverage. Zero includes ties. Leave blank to include sets with only one store.",
         )
+        min_score = st.number_input("Minimum true deal score", 0, 100, key="find_min_score")
+        min_stars = st.number_input(
+            "Minimum fan stars",
+            0.0,
+            5.0,
+            step=0.1,
+            key="find_min_stars",
+            help="Zero includes sets with no fan rating.",
+        )
         tracked_low = st.checkbox(
             "At tracked low",
             key="find_tracked_low",
@@ -718,6 +821,8 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         verified=verified,
         trusted=trusted,
         tracked_low=tracked_low,
+        min_score=min_score,
+        min_stars=D(str(min_stars)),
         sort=sort,
     )
     if not demo:
@@ -1113,11 +1218,13 @@ def explore(db, items, cfg, demo):
             basis: float(m.price),
             "Off": float(m.percent),
             "Save": float(m.saved),
-            "Room for fees": float(cfg.allowance(m.item.msrp, m.offer.price))
+            "Room for fees": float(cfg.allowance(m.item.msrp, m.offer.known_cost))
             if m.offer.total is None
             else None,
             "Seller": m.offer.seller or None,
             "Feedback count": m.offer.feedback_count,
+            "Fan stars": fan_label(m.item),
+            "Seller reliability": m.result.reliability,
             "US retail": float(m.item.msrp),
             "MSRP": "Verified" if m.item.verified else "Verify",
             "Store": m.offer.market,
@@ -1127,7 +1234,7 @@ def explore(db, items, cfg, demo):
             "Year": m.item.year,
             "Age": m.item.min_age,
             "Condition": t.advertised_condition(m.offer, m.origin),
-            "Score": m.result.score,
+            "True deal score": m.result.score,
             "Confidence": m.result.confidence,
             "Status": m.result.grade,
             "As of": t.when(m.seen),
@@ -1398,6 +1505,7 @@ def browse(db, items, watched, demo):
     )
     orders = {
         "Release year": lambda i: i.year,
+        "Fan rating": lambda i: i.stars,
         "Theme": lambda i: i.theme.casefold(),
         "Pieces": lambda i: i.pieces,
         "Recommended age": lambda i: i.min_age,
@@ -1420,9 +1528,9 @@ def browse(db, items, watched, demo):
     if not filt:
         st.info("No sets match these filters. Try a wider range or clear the search.")
         return
-    if order == "Recommended age":
-        unknown = [i for i in filt if i.min_age is None]
-        filt = [i for i in filt if i.min_age is not None]
+    if order in ("Recommended age", "Fan rating"):
+        unknown = [i for i in filt if orders[order](i) is None]
+        filt = [i for i in filt if orders[order](i) is not None]
     else:
         unknown = []
     filt.sort(key=orders[order], reverse=descending)
@@ -1435,6 +1543,7 @@ def browse(db, items, watched, demo):
             {
                 "Set": v.number,
                 "Name": v.name,
+                "Fan stars": fan_label(v),
                 "Theme": v.theme,
                 "Year": v.year,
                 "Pieces": v.pieces,
@@ -1460,6 +1569,7 @@ def browse(db, items, watched, demo):
         "Inspect or watch", [v.number for v in filt], format_func=lambda x: label(items, x)
     )
     i = items[n]
+    rating_details(i, demo)
     if i.source.startswith("https://"):
         st.link_button("View price source", i.source)
     search_links(i)
@@ -1484,8 +1594,9 @@ def watch_editor(db, n, goal, item_goal):
         value=float(item_goal) if item_goal else None,
         key="item_target" + n,
     )
+    rules = t.settings(db).alerts
     st.caption(
-        f"Alerts require {t.MIN_ALERT_PIECES}+ pieces and at least {t.MIN_ALERT_DISCOUNT}% off. "
+        f"Alerts require {rules.min_pieces}+ pieces and at least {rules.min_off:g}% off. "
         "Optional targets narrow these alerts. Item prices can exclude shipping."
     )
     if st.button("Save to watchlist", type="primary", key="save_watch" + n):
@@ -1510,6 +1621,7 @@ def compare_stores(db, items, cfg, demo):
     )
     item = items[n]
     links = retailer_links(item)
+    rating_details(item, demo)
     st.caption(f"{item.theme} · {item.pieces:,} pieces · US retail {money(item.msrp)} · New sets")
     for col, (name, url) in zip(st.columns(4), links.items()):
         col.link_button(f"Search {name}", url, width="stretch")
@@ -1650,12 +1762,77 @@ def history(db, items):
     )
 
 
-def alert_controls(cfg):
-    st.write(f"**{t.MIN_ALERT_PIECES}+ pieces · {t.MIN_ALERT_DISCOUNT}% off or more**")
+def alert_controls(db, cfg):
+    rules = cfg.alerts
+    st.write(f"**{rules.min_pieces}+ pieces · {rules.min_off:g}% off or more**")
     st.caption(
-        "Every live refresh checks this rule across the sets it finds. Prices include shipping and "
-        "fees when known. Item-only alerts and catalog prices awaiting MSRP verification are labeled."
+        "Only new qualifying matches and configured price changes trigger notifications. Existing watch targets can narrow the rules further."
     )
+    with st.expander("Smart alert rules"), st.form("alert_rules"):
+        a, b, c = st.columns(3)
+        pieces = a.number_input("Minimum pieces", 1, value=rules.min_pieces)
+        percent = b.number_input("Minimum off (%)", 0.0, 100.0, float(rules.min_off))
+        savings = c.number_input("Minimum savings ($)", 0.0, value=float(rules.savings))
+        score = a.number_input("Minimum true deal score", 0, 100, rules.min_score)
+        stars = b.number_input("Minimum fan stars", 0.0, 5.0, float(rules.min_stars), step=0.1)
+        repeat = c.number_input(
+            "Repeat after drop (%)", 0.1, 100.0, float(rules.repeat_drop), step=0.5
+        )
+        watched = a.checkbox("Watchlist only", rules.watched_only)
+        delivered = b.checkbox("Delivered prices only", rules.delivered_only)
+        reliable = c.checkbox("Seller meets my minimums", rules.reliable_only)
+        qualified = a.checkbox("Best deals only", rules.qualified_only)
+        sellers = b.checkbox("Lower price from a different seller", rules.seller_changes)
+        st.caption(
+            "Zero stars includes unrated sets. Best deals requires verified launch MSRP, an eligible seller and a complete checkout price. Different-seller alerts apply to general catalog matches."
+        )
+        if st.form_submit_button("Save alert rules", type="primary"):
+            updated = AlertRules(
+                min_pieces=pieces,
+                min_off=percent,
+                savings=savings,
+                min_score=score,
+                min_stars=stars,
+                repeat_drop=repeat,
+                watched_only=watched,
+                delivered_only=delivered,
+                reliable_only=reliable,
+                qualified_only=qualified,
+                seller_changes=sellers,
+            )
+            t.save_config(db, cfg.model_copy(update={"alerts": updated}))
+            st.rerun()
+    matches = t.alert_preview(db, cfg, int(time()))
+    with st.expander(f"Current matches · {len(matches):,} offers"):
+        st.caption(
+            "Saved rules applied to recent quotes, including previously alerted deals. Only fresh checks can send a notification. Prices include all known charges."
+        )
+        if matches:
+            st.dataframe(
+                [
+                    {
+                        "Set": f"{i.number} · {i.name}",
+                        "Store": o.market,
+                        "Known cost": float(o.known_cost),
+                        "Delivery": "Confirmed" if o.total is not None else "Check charges",
+                        "Deal score": r.score,
+                        "Fan stars": fan_label(i),
+                        "Seller": r.reliability,
+                        "Offer": o.url,
+                    }
+                    for i, o, r in matches
+                ],
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Known cost": st.column_config.NumberColumn(format="$%.2f"),
+                    "Offer": st.column_config.LinkColumn(display_text="Open"),
+                },
+            )
+        else:
+            st.caption(
+                "No recent offers match. Check whether your rules require ratings or delivered totals that the stores haven’t supplied."
+            )
     if sys.platform != "darwin":
         st.info("Desktop notifications require macOS. Recent alerts appear below.")
         return
@@ -1699,7 +1876,8 @@ def configure(db, cfg, items):
     )
     for name, keys in sources.KEYS.items():
         if not keys:
-            st.text(name + "  •  Public US deals")
+            purpose = "Public fan ratings" if name == "Brick Insights" else "Public US deals"
+            st.text(name + "  •  " + purpose)
             continue
         if name == "BrickEconomy" and not sources.ready(name):
             st.text(
@@ -1753,6 +1931,7 @@ def configure(db, cfg, items):
                     db,
                     Settings(
                         zip_code=zipcode,
+                        alerts=cfg.alerts,
                         positive=pos,
                         feedback=score,
                         themes=themes,
@@ -1761,6 +1940,32 @@ def configure(db, cfg, items):
                     ),
                 )
                 st.rerun()
+
+    with st.expander(
+        f"Fan ratings · {sum(bool(i.stars) for i in items.values()):,} of {len(items):,} sets rated"
+    ):
+        st.caption(
+            "Each full scan checks one catalog year and up to four sets on Brick Insights. This button checks up to ten years and twelve sets due for an update. Large catalog updates can take several minutes."
+        )
+        if st.button("Refresh fan ratings"):
+            with (
+                st.spinner("Checking fan scores…"),
+                httpx.Client(
+                    timeout=20, headers={"User-Agent": "PersonalLEGODealFinder/1.0"}
+                ) as client,
+            ):
+                report = ratings.refresh(
+                    db,
+                    client,
+                    sorted(items.values(), key=lambda i: (bool(i.stars), -i.year)),
+                    int(time()),
+                    year_limit=10,
+                    review_limit=12,
+                )
+            st.session_state["fan_status"] = report
+            st.rerun()
+        for site, info in st.session_state.pop("fan_status", {}).items():
+            st.caption(f"{site} · {info}")
 
 
 def main():
@@ -1843,7 +2048,7 @@ def main():
         elif page == "Compare stores":
             compare_stores(db, items, cfg, demo)
         elif page == "Alerts":
-            alert_controls(cfg)
+            alert_controls(db, cfg)
             rows = db.execute("SELECT * FROM notices ORDER BY id DESC LIMIT 100").fetchall()
             if not rows:
                 st.info("Your first matching live offer will appear here.")
@@ -1857,6 +2062,7 @@ def main():
             item_goals = t.item_targets(db)
             for n, goal in watched.items():
                 st.subheader(label(items, n))
+                st.caption(fan_label(items[n]))
                 search_links(items[n])
                 st.button("Compare stores", key="compare" + n, on_click=open_comparison, args=(n,))
                 watch_editor(db, n, goal, item_goals.get(n))

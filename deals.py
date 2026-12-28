@@ -36,7 +36,24 @@ class Model(BaseModel):
     )
 
 
+class FanRating(Model):
+    site: str
+    stars: D = Field(gt=0, le=5)
+    votes: int | None = Field(default=None, gt=0)
+    url: str
+    checked: int
+
+
 class Set(Model):
+    ratings: list[FanRating] = Field(default_factory=list, exclude=True)
+
+    @property
+    def stars(self):
+        if self.ratings:
+            return (sum(r.stars for r in self.ratings) / len(self.ratings)).quantize(
+                D(".1"), rounding=ROUND_HALF_UP
+            )
+
     number: Number
     name: str = Field(min_length=1)
     theme: str = Field(min_length=1)
@@ -71,7 +88,22 @@ class Tier(Model):
 BANDS = [(400, 20, 100), (200, 25, 50), (100, 25, 25), (50, 30, 15), (0, 35, 10)]
 
 
+class AlertRules(Model):
+    min_pieces: int = Field(default=201, ge=1)
+    min_off: D = Field(default=30, ge=0, le=100)
+    savings: Money = D(0)
+    min_score: int = Field(default=0, ge=0, le=100)
+    min_stars: D = Field(default=0, ge=0, le=5)
+    repeat_drop: D = Field(default=5, gt=0, le=100)
+    watched_only: bool = False
+    delivered_only: bool = False
+    reliable_only: bool = False
+    qualified_only: bool = False
+    seller_changes: bool = True
+
+
 class Settings(Model):
+    alerts: AlertRules = Field(default_factory=AlertRules)
     zip_code: str = Field(default="", pattern=r"^(\d{5})?$")
     positive: D = Field(default=99, ge=0, le=100)
     feedback: int = Field(default=100, ge=1)
@@ -126,6 +158,10 @@ class Offer(Model):
         ):
             raise ValueError("Use an HTTPS link")
         return v
+
+    @property
+    def known_cost(self):
+        return self.price + (self.shipping or 0) + (self.fees or 0)
 
     @property
     def total(self):
@@ -218,7 +254,32 @@ def complaints(entries):
 GRADES = ["Exceptional", "Great deal", "Good deal", "Limited history", "Normal market price"]
 
 
+def seller_reliability(o, cfg):
+    if any(" complaints (" in flag for flag in o.concerns):
+        return "Complaint flags"
+    if (o.positive is not None and o.positive < cfg.positive) or (
+        o.feedback is not None and o.feedback < cfg.feedback
+    ):
+        return "Below minimum"
+    if not o.seller or o.feedback is None or o.positive is None:
+        return "Count only" if o.seller and o.feedback_count is not None else "Unknown"
+    if o.positive >= D("99.5") and o.feedback >= 500 and (o.comments_checked or 0) >= 10:
+        return "Strong"
+    return "Meets minimums"
+
+
 class Result(Model):
+    reliability: str = "Unknown"
+    comparison_store: str = ""
+
+    @property
+    def reliable(self):
+        return self.reliability in ("Strong", "Meets minimums")
+
+    @property
+    def risky(self):
+        return self.reliability in ("Complaint flags", "Below minimum")
+
     grade: str
     reasons: list[str] = []
     saved: D | None = None
@@ -244,8 +305,8 @@ class Result(Model):
 
 SCORE_WEIGHTS = {
     "Retail discount": 30,
-    "Sold market": 25,
-    "Seller": 15,
+    "Market comparison": 20,
+    "Seller": 20,
     "Prior low": 15,
     "Shipping and fees": 10,
     "Theme value per piece": 5,
@@ -253,17 +314,23 @@ SCORE_WEIGHTS = {
 
 
 def deal_points(item, offer, cfg, benchmark, prior_low, theme_rate):
-    price = offer.total if offer.total is not None else offer.price
+    price = offer.known_cost
     fractions = dict.fromkeys(SCORE_WEIGHTS)
     # Full credit at 50% below MSRP and 30% below a reliable sold median.
-    fractions["Retail discount"] = 2 * (1 - price / item.msrp)
+    retail = min(D(1), 2 * (1 - price / item.msrp))
+    fractions["Retail discount"] = retail if item.verified else retail * D(".65")
     if benchmark and benchmark.count >= 10:
-        fractions["Sold market"] = (1 - price / benchmark.median) / D(".30")
-    if offer.seller and offer.positive is not None and offer.feedback is not None:
+        fractions["Market comparison"] = (1 - price / benchmark.median) / D(".30")
+    risk = seller_reliability(offer, cfg)
+    if risk in ("Below minimum", "Complaint flags"):
+        fractions["Seller"] = D(0)
+    elif risk in ("Strong", "Meets minimums"):
         rating = max(D(0), (offer.positive - 95) / 5)
-        fractions["Seller"] = rating * min(D(1), D(offer.feedback) / cfg.feedback)
+        volume = min(D(1), D(offer.feedback) / max(cfg.feedback, 300))
+        fractions["Seller"] = rating * volume
     if prior_low:
-        fractions["Prior low"] = 1 - (price / prior_low - 1) * 4
+        comparable = offer.total if offer.total is not None else offer.price
+        fractions["Prior low"] = 1 - (comparable / prior_low - 1) * 4
     if offer.total is not None:
         fractions["Shipping and fees"] = 1 - (offer.total / offer.price - 1) * 5
     if theme_rate:
@@ -278,6 +345,7 @@ def deal_points(item, offer, cfg, benchmark, prior_low, theme_rate):
 
 def evaluate(item, o, cfg, benchmark=None, prior_low=None, theme_rate=None):
     points = deal_points(item, o, cfg, benchmark, prior_low, theme_rate)
+    reliability = seller_reliability(o, cfg)
     reasons = list(o.concerns)
     issue = issues(item, o.title, o.condition)
     if issue:
@@ -301,7 +369,12 @@ def evaluate(item, o, cfg, benchmark=None, prior_low=None, theme_rate=None):
     ):
         reasons.append("Seller feedback missing or below minimum")
     if o.total is None:
-        return Result(grade="Review", reasons=reasons + ["Shipping or fees unknown"], points=points)
+        return Result(
+            grade="Review",
+            reasons=reasons + ["Shipping or fees unknown"],
+            points=points,
+            reliability=reliability,
+        )
     saved = item.msrp - o.total
     discount = 100 * saved / item.msrp
     market = None
@@ -324,6 +397,7 @@ def evaluate(item, o, cfg, benchmark=None, prior_low=None, theme_rate=None):
     else:
         grade = "Good deal"
     return Result(
+        reliability=reliability,
         grade=grade,
         reasons=reasons,
         saved=saved,

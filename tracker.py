@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from pydantic import TypeAdapter
 
 import discovery
+import ratings
 import sources
 from deals import GRADES, Benchmark, D, Offer, Result, Set, Settings, evaluate, issues
 
@@ -33,8 +34,8 @@ MIN_ALERT_PIECES = 201
 MIN_ALERT_DISCOUNT = 30
 
 
-def alert_ceiling(item):
-    return item.msrp * (100 - MIN_ALERT_DISCOUNT) / 100
+def alert_ceiling(item, rules):
+    return min(item.msrp * (100 - rules.min_off) / 100, item.msrp - rules.savings)
 
 
 def connect(path=None):
@@ -44,6 +45,8 @@ def connect(path=None):
     db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS fan_cache(provider TEXT, scope TEXT, checked INTEGER, payload TEXT,
+      PRIMARY KEY(provider,scope));
     CREATE TABLE IF NOT EXISTS catalog(number TEXT PRIMARY KEY, doc TEXT, enriched INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS brickset_years(year INTEGER PRIMARY KEY, fetched INTEGER, sets BLOB);
     CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY, doc TEXT);
@@ -85,10 +88,12 @@ def save_item(db, item, stamp=0):
 
 
 def catalog(db):
-    return {
+    result = {
         r["number"]: Set.model_validate_json(r["doc"])
         for r in db.execute("SELECT * FROM catalog ORDER BY number")
     }
+    ratings.attach(db, result)
+    return result
 
 
 def release_years():
@@ -263,7 +268,17 @@ def listings(db, cfg, stamp=None):
             prices = observations(db, number, o.condition, seen - 1, basis)
             lows[lookup] = min((p for _, p in prices), default=None)
         r = evaluate(item, o, cfg, b, lows[lookup], themes.get(item.theme))
+        # The official sale feed verifies the storefront, but supplies no buyer feedback.
+        if origin == "LEGO US Sale" and o.market == "LEGO" and r.reliability == "Unknown":
+            r.reliability = "LEGO direct"
         result.append((item, o, r, b, origin, seen))
+    # Completed sales have priority. Asking prices can supply up to half the market points.
+    for entry, alternative, store in comparable_prices(result, stamp, cfg):
+        _, offer, score, *_ = entry
+        if alternative is not None and score.points["Market comparison"] is None:
+            gap = 1 - offer.known_cost / alternative
+            score.points["Market comparison"] = round(10 * max(D(0), min(D(1), gap / D(".20"))))
+            score.comparison_store = store
     result.sort(
         key=lambda x: (
             GRADES.index(x[2].grade) if x[2].grade in GRADES else 6,
@@ -312,6 +327,31 @@ def current_quotes(entries, now):
         if now - seen > lifetime(offer, origin) or "Recheck destination ZIP" in result.reasons:
             continue
         yield entry
+
+
+def comparable_prices(entries, now, cfg):
+    """Pair each eligible discount with the cheapest like-for-like rival before filters."""
+    groups = defaultdict(dict)
+    eligible = []
+    for entry in current_quotes(entries, now):
+        item, offer, result, *_ = entry
+        if (
+            (offer.condition == "Complete used" and not cfg.used)
+            or offer.protected is False
+            or result.risky
+            or not item.msrp * D(".30") < offer.known_cost < item.msrp
+        ):
+            continue
+        key = (item.number, offer.condition, offer.shipping is not None, offer.fees is not None)
+        stores = groups[key]
+        stores[offer.market] = min(offer.known_cost, stores.get(offer.market, offer.known_cost))
+        eligible.append((entry, stores))
+    for entry, stores in eligible:
+        alternatives = (
+            (price, market) for market, price in stores.items() if market != entry[1].market
+        )
+        price, store = min(alternatives, default=(None, ""))
+        yield entry, price, store
 
 
 def store_quotes(db, cfg, number, now):
@@ -401,7 +441,7 @@ def discounts(
         if (qualified and not result.qualifies) or result.score < min_score:
             continue
         price = offer.total if delivered else offer.price
-        if pricing and (offer.total or offer.price) > pricing.ceiling(item.msrp):
+        if pricing and offer.known_cost > pricing.ceiling(item.msrp):
             continue
         if price is None or price >= item.msrp or (budget is not None and price > budget):
             continue
@@ -415,17 +455,29 @@ def discounts(
     return sorted(best.values(), key=lambda match: -match.percent)
 
 
-def best_target_prices(entries, watched, item_limits, stamp):
+def best_target_prices(entries, watched, item_limits, stamp, rules, *, preview=False):
     best = {}
     for item, offer, result, _, origin, seen in entries:
         if (
             (origin != "Live" and origin not in discovery.PROVIDERS)
-            or item.pieces < MIN_ALERT_PIECES
+            or item.pieces < rules.min_pieces
+            or (rules.watched_only and item.number not in watched)
+            or (rules.delivered_only and offer.total is None)
+            or (rules.reliable_only and not result.reliable)
+            or (rules.qualified_only and not result.qualifies)
+            or result.risky
+            or offer.protected is False
+            or offer.known_cost <= item.msrp * D(".30")
+            or result.score < rules.min_score
+            or (item.stars or 0) < rules.min_stars
             or not offer.active
             or not offer.fixed
         ):
             continue
-        if seen != stamp and not (
+        if preview:
+            if not stamp - lifetime(offer, origin) <= seen <= stamp:
+                continue
+        elif seen != stamp and not (
             (origin in discovery.PROVIDERS or offer.market == "Amazon")
             and stamp - DAY <= seen <= stamp
         ):
@@ -446,8 +498,8 @@ def best_target_prices(entries, watched, item_limits, stamp):
 
         delivered = watched.get(item.number)
         item_limit = item_limits.get(item.number)
-        price = offer.total if offer.total is not None else offer.price
-        ceiling = alert_ceiling(item)
+        price = offer.known_cost
+        ceiling = alert_ceiling(item, rules)
         # Explicit targets can narrow the catalog rule. Unknown delivery costs
         # can satisfy an item target, never a delivered target.
         limits = []
@@ -460,16 +512,31 @@ def best_target_prices(entries, watched, item_limits, stamp):
         for basis, limit, target_price in limits:
             condition = "Sealed" if offer.condition == "Unconfirmed new" else offer.condition
             key = (item.number, condition, basis)
-            meets = price <= ceiling and (limit is None or target_price <= limit)
+            meets = (
+                price < item.msrp and price <= ceiling and (limit is None or target_price <= limit)
+            )
             rank = (not meets, price, -result.score)
             if key not in best or rank < best[key][0]:
                 best[key] = rank, limit, item, offer, result, origin
     return best
 
 
+def alert_preview(db, cfg, stamp):
+    """Preview matching cached listings without rearming or recording any alert."""
+    matches = best_target_prices(
+        listings(db, cfg, stamp), watchlist(db), item_targets(db), stamp, cfg.alerts, preview=True
+    )
+    unique = {}
+    for rank, _, item, offer, result, origin in matches.values():
+        if not rank[0]:
+            unique[key_for(offer, origin)] = item, offer, result
+    return sorted(unique.values(), key=lambda row: row[1].known_cost)
+
+
 def notify(db, entries, watched, stamp):
     messages = []
-    best = best_target_prices(entries, watched, item_targets(db), stamp)
+    rules = settings(db).alerts
+    best = best_target_prices(entries, watched, item_targets(db), stamp, rules)
     alerted = set()
     for key, (rank, limit, item, offer, result, origin) in best.items():
         missed, price, _ = rank
@@ -479,15 +546,19 @@ def notify(db, entries, watched, stamp):
             continue
         last = db.execute("SELECT price FROM target_hits WHERE " + lookup, key).fetchone()
         seller = offer.market + ":" + offer.seller
-        if last and price > D(last[0]) * D(".95"):
-            if key[2] != "catalog" or price >= D(last[0]):
+        trigger = "Target reached" if limit else "Discount match"
+        if last:
+            trigger = f"Down ${D(last[0]) - price:.2f} since last alert"
+        if last and price > D(last[0]) * (100 - rules.repeat_drop) / 100:
+            if not rules.seller_changes or key[2] != "catalog" or price >= D(last[0]):
                 continue
             previous = db.execute(
                 "SELECT seller FROM notices WHERE number=? AND condition=? ORDER BY id DESC LIMIT 1",
                 (item.number, key[1]),
             ).fetchone()
-            if previous and previous[0] == seller:
+            if not previous or previous[0] == seller:
                 continue
+            trigger = "Lower price from another seller"
         db.execute("INSERT OR REPLACE INTO target_hits VALUES(?,?,?,?)", (*key, str(price)))
         # Removing a watch must not repeat a price already reported for that set.
         if limit:
@@ -504,8 +575,10 @@ def notify(db, entries, watched, stamp):
             basis = "reported price · confirm checkout total"
         reference = "MSRP" if item.verified else "catalog retail · verify MSRP"
         percent = 100 * (item.msrp - price) / item.msrp
+        if offer.total is None and price != offer.price:
+            basis = "known cost · confirm remaining charges"
         summary = (
-            f"{item.number} {item.name} · {item.pieces:,} pieces · {percent:.1f}% off · "
+            f"{trigger} · {item.number} {item.name} · {item.pieces:,} pieces · {percent:.1f}% off · "
             f"${price:.2f} {basis} · ${item.msrp:.2f} {reference} · {offer.market} · "
             f"{advertised_condition(offer, origin)}"
         )
@@ -513,6 +586,9 @@ def notify(db, entries, watched, stamp):
             summary += f" via {origin}"
         if limit:
             summary += f" · {key[2]} target ${limit:.2f}"
+        summary += f" · Deal {result.score}/100 · Seller {result.reliability}"
+        if item.stars:
+            summary += f" · ★ {item.stars}/5"
         if result.reasons:
             summary += " · verify at checkout"
         db.execute(
@@ -730,9 +806,9 @@ def refresh(db, only=None):
                         n: max(goal or 0, item_limits.get(n, 0)) for n, goal in watched.items()
                     }
                     for item in items:
-                        if item.pieces >= MIN_ALERT_PIECES:
+                        if item.pieces >= cfg.alerts.min_pieces:
                             targets[item.number] = max(
-                                alert_ceiling(item), targets.get(item.number, 0)
+                                alert_ceiling(item, cfg.alerts), targets.get(item.number, 0)
                             )
                     # Search recent listings, then probe watched sets and rotating catalog sets by price.
                     queries = [("LEGO sealed" if not cfg.used else "LEGO", items, "newlyListed")]
@@ -787,6 +863,15 @@ def refresh(db, only=None):
                     if source in ("eBay", "Brick Owl"):
                         clear_live(db, source, only)
                     status(db, source, "Failed • " + sources.message(exc))
+        if not only and (sources.ready("Brickset") or sources.ready("Brick Insights")):
+            quoted = {r[0] for r in db.execute("SELECT DISTINCT number FROM offers")}
+            priority = sorted(
+                items, key=lambda i: (i.number not in watched, i.number not in quoted, -i.year)
+            )
+            results = ratings.refresh(db, client, priority, stamp)
+            with db:
+                for provider, info in results.items():
+                    status(db, provider + " ratings", info)
     with db:
         db.execute("DELETE FROM history WHERE seen<?", (stamp - 180 * DAY,))
         db.execute("DELETE FROM item_history WHERE seen<?", (stamp - 180 * DAY,))

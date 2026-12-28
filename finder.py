@@ -3,7 +3,7 @@
 import csv
 import json
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from io import StringIO
 
@@ -15,13 +15,15 @@ from tracker import (
     MIN_ALERT_DISCOUNT,
     MIN_ALERT_PIECES,
     Discount,
-    current_quotes,
+    comparable_prices,
     observations,
     price_source,
 )
 
 SORTS = (
     "Recommended",
+    "True deal score",
+    "Fan rating",
     "Biggest discount",
     "Most saved",
     "Biggest store gap",
@@ -47,6 +49,8 @@ class Filters:
     trusted: bool = False
     watchlist: bool = False
     tracked_low: bool = False
+    min_stars: D = field(default_factory=D)
+    min_score: int = 0
     sort: str = SORTS[0]
 
 
@@ -112,34 +116,22 @@ def checkout_total(pick, extra):
 
 def offers(entries, now, cfg: Settings):
     """Use every known mandatory charge, leaving incomplete totals explicitly provisional."""
-    picks = []
-    stores = defaultdict(dict)
-    for item, offer, result, _, origin, seen in current_quotes(entries, now):
-        # Known disqualifiers belong in the review queue. Missing information remains filterable.
-        if (
-            (offer.condition == "Complete used" and not cfg.used)
-            or offer.protected is False
-            or (offer.positive is not None and offer.positive < cfg.positive)
-            or (offer.feedback is not None and offer.feedback < cfg.feedback)
-            or any(" complaints (" in flag for flag in offer.concerns)
-        ):
-            continue
-        price = offer.price + (offer.shipping or 0) + (offer.fees or 0)
+    for entry, other_price, other_store in comparable_prices(entries, now, cfg):
+        item, offer, result, _, origin, seen = entry
+        price = offer.known_cost
         saved = item.msrp - price
-        if 0 < saved < item.msrp * D(".70"):
-            pick = Pick(item, offer, result, price, saved, 100 * saved / item.msrp, origin, seen)
-            picks.append(pick)
-            prices = stores[item.number, price_basis(pick)]
-            prices[offer.market] = min(price, prices.get(offer.market, price))
-
-    # Keep the comparison independent of filters. A budget or store selection can hide a cheaper offer.
-    for pick in picks:
-        prices = stores[pick.item.number, price_basis(pick)]
-        alternatives = (
-            (price, market) for market, price in prices.items() if market != pick.offer.market
+        yield Pick(
+            item,
+            offer,
+            result,
+            price,
+            saved,
+            100 * saved / item.msrp,
+            origin,
+            seen,
+            other_price=other_price,
+            other_store=other_store,
         )
-        pick.other_price, pick.other_store = min(alternatives, default=(None, ""))
-        yield pick
 
 
 def attach_history(db, quotes, now):
@@ -259,16 +251,6 @@ def meets_size_and_discount(m):
     return m.item.pieces >= MIN_ALERT_PIECES and m.percent >= MIN_ALERT_DISCOUNT
 
 
-def seller_meets_minimums(o, cfg):
-    return bool(
-        o.seller
-        and o.positive is not None
-        and o.positive >= cfg.positive
-        and o.feedback is not None
-        and o.feedback >= cfg.feedback
-    )
-
-
 def shortlist(quotes, cfg, filters=Filters(), watched=()):
     """Filter individual quotes, then choose a representative for each set and store."""
     terms = clean(filters.search).split()
@@ -287,7 +269,9 @@ def shortlist(quotes, cfg, filters=Filters(), watched=()):
             or (filters.delivered and offer.total is None)
             or (filters.thresholds and m.price > cfg.ceiling(item.msrp))
             or (filters.verified and not item.verified)
-            or (filters.trusted and not seller_meets_minimums(offer, cfg))
+            or (filters.trusted and not m.result.reliable)
+            or (item.stars or 0) < filters.min_stars
+            or m.result.score < filters.min_score
             or (filters.tracked_low and not m.at_low)
         ):
             continue
@@ -329,12 +313,15 @@ def ranking(cfg, sort):
             not m.result.qualifies,
             not meets_size_and_discount(m),
             m.price > cfg.ceiling(m.item.msrp),
+            -m.result.score,
             -m.percent,
             -m.saved,
         )
 
     order = {
         "Recommended": priority,
+        "True deal score": lambda m: -m.result.score,
+        "Fan rating": lambda m: -(m.item.stars or 0),
         "Biggest discount": lambda m: -m.percent,
         "Most saved": lambda m: -m.saved,
         "Biggest store gap": lambda m: -m.gap if m.gap is not None else D("Infinity"),
@@ -415,6 +402,10 @@ def export_picks(groups, cfg, visit):
             "Since last visit",
             "Seller",
             "Positive percent",
+            "Fan stars out of 5",
+            "Fan sites",
+            "True deal score",
+            "Seller reliability",
             "Feedback score",
             "Status",
             "Source",
@@ -450,6 +441,10 @@ def export_picks(groups, cfg, visit):
             visit.change(m) if visit else "",
             o.seller,
             o.positive,
+            item.stars,
+            ", ".join(r.site for r in item.ratings),
+            m.result.score,
+            m.result.reliability,
             o.feedback,
             m.result.grade,
             price_source(o, m.origin),
