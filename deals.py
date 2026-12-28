@@ -100,6 +100,7 @@ class AlertRules(Model):
     reliable_only: bool = False
     qualified_only: bool = False
     seller_changes: bool = True
+    ebay_low_only: bool = False
 
 
 class Settings(Model):
@@ -136,6 +137,8 @@ class Offer(Model):
     url: str = ""
     price: Money = Field(gt=0)
     shipping: Money | None = None
+    us_shipping: Money | None = None
+    reported_positive_floor: D | None = Field(default=None, gt=0, le=100)
     fees: Money | None = None
     condition: Condition = "Unknown"
     seller: str = ""
@@ -160,8 +163,17 @@ class Offer(Model):
         return v
 
     @property
+    def shipping_basis(self):
+        return (
+            "US estimate"
+            if self.us_shipping is not None and self.shipping is None
+            else self.shipping is not None
+        )
+
+    @property
     def known_cost(self):
-        return self.price + (self.shipping or 0) + (self.fees or 0)
+        shipping = self.shipping if self.shipping is not None else self.us_shipping
+        return self.price + (shipping or 0) + (self.fees or 0)
 
     @property
     def total(self):
@@ -262,6 +274,8 @@ def seller_reliability(o, cfg):
     ):
         return "Below minimum"
     if not o.seller or o.feedback is None or o.positive is None:
+        if o.reported_positive_floor is not None:
+            return f"{o.reported_positive_floor:g}%+ reported"
         return "Count only" if o.seller and o.feedback_count is not None else "Unknown"
     if o.positive >= D("99.5") and o.feedback >= 500 and (o.comments_checked or 0) >= 10:
         return "Strong"
@@ -271,6 +285,11 @@ def seller_reliability(o, cfg):
 class Result(Model):
     reliability: str = "Unknown"
     comparison_store: str = ""
+    ebay_days: int = 0
+    ebay_low: D | None = None
+    ebay_typical: D | None = None
+    ebay_discount: D | None = None
+    at_ebay_low: bool = False
 
     @property
     def reliable(self):

@@ -11,6 +11,7 @@ from functools import partial
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import httpx
 from bs4 import BeautifulSoup
 
 from deals import EXCLUDE, UNSEALED, D, Offer, clean
@@ -212,38 +213,122 @@ def brickfact(client, items, stamp, *, stores=BRICKFACT_STORES):
                 )
 
 
+BRICKDISCOUNTS = "https://brickdiscounts.com/"
+EBAY_MAX_AGE = 6 * 3600
+EBAY_DEALS = BRICKDISCOUNTS + "lego-deals-on-ebay/"
+
+
+def ebay_listing(card):
+    """Strip referral parameters. Reject conflicting or off-site listing links."""
+    links = card.select(".deal-cta[href], .deal-title a[href], .deal-media a[href]")
+    urls = {a["href"].split("?")[0] for a in links}
+    if len(urls) == 1:
+        url = urls.pop()
+        if re.fullmatch(r"https://www\.ebay\.com/itm/[0-9]{9,15}", url):
+            return url
+
+
+def screened_listings(client):
+    """Only attribute the published feedback floor to listings on the screened page."""
+    response = client.get(EBAY_DEALS)
+    response.raise_for_status()
+    page = BeautifulSoup(response.text, "html.parser")
+    intro = page.select_one(".ebay-deals__intro")
+    if not intro or "from sellers with 98%+ positive feedback" not in intro.get_text(
+        " ", strip=True
+    ):
+        return set()
+    return {
+        (number.get_text(strip=True), url)
+        for card in page.select("article.deal-card")
+        if (number := card.select_one(".deal-setnum")) and (url := ebay_listing(card))
+    }
+
+
+def deal_card(card, items, stamp):
+    fields = [
+        card.select_one(sel) for sel in (".deal-setnum", ".retailer", ".deal-price", ".deal-asof")
+    ]
+    if not all(fields):
+        return
+    number, market, amount, checked = [field.get_text(strip=True) for field in fields]
+    age = re.fullmatch(r"Checked (\d+) (second|minute|hour)s? ago", checked, re.IGNORECASE)
+    if (
+        number not in items
+        or market not in ("LEGO", "eBay")
+        or not age
+        or not PRICE.fullmatch(amount)
+    ):
+        return
+    price = usd(amount)
+    seen = stamp - int(age[1]) * {"second": 1, "minute": 60, "hour": 3600}[age[2].lower()]
+    if not price or seen <= stamp - MAX_AGE:
+        return
+    link = f"{BRICKDISCOUNTS}sets/{number}/"
+    if fields[0].get("href", link) != link:
+        return
+    item = items[number]
+    offer = quote_for(item, market, price, link, "BrickDiscounts · shipping may be included")
+    if market == "eBay" and card.select_one(".deal-cta[href]") and not ebay_listing(card):
+        return
+    if market == "eBay" and (url := ebay_listing(card)):
+        if seen <= stamp - EBAY_MAX_AGE:
+            return
+        image = card.select_one(".deal-media img[alt]")
+        if image and not image["alt"].strip().endswith(" " + number):
+            return
+        offer.url = url
+        if ship := card.select_one(".deal-ship"):
+            label = ship.get_text(" ", strip=True)
+            if label.casefold() == "free shipping":
+                shipping = D(0)
+            elif re.fullmatch(r"incl\. \$[0-9]+(?:\.[0-9]{1,2})? shipping", label, re.IGNORECASE):
+                shipping = usd(label)
+            else:
+                return
+            if shipping is None or shipping >= price:
+                return
+            # The headline already includes shipping. Preserve its total exactly.
+            offer.price = price - shipping
+            offer.us_shipping = shipping
+            offer.concerns = [
+                "BrickDiscounts · US shipping estimate included. Verify listing, seller and checkout price."
+            ]
+    return seen, offer
+
+
 def brickdiscounts(client, items, stamp):
-    for url in ("https://brickdiscounts.com/", "https://brickdiscounts.com/?bd_page=2"):
+    quotes = []
+    for page_no in range(1, 21):
+        url = BRICKDISCOUNTS + (f"?bd_page={page_no}" if page_no > 1 else "")
         response = client.get(url)
         response.raise_for_status()
-        cards = BeautifulSoup(response.text, "html.parser").select("article.deal-card")
+        page = BeautifulSoup(response.text, "html.parser")
+        cards = page.select("article.deal-card")
         if not cards:
             raise ValueError("Missing BrickDiscounts listings")
         for card in cards:
-            fields = [
-                card.select_one(selector)
-                for selector in (".deal-setnum", ".retailer", ".deal-price", ".deal-asof")
-            ]
-            if not all(fields):
-                continue
-            number, market, amount, checked = [field.get_text(strip=True) for field in fields]
-            price = usd(amount)
-            age = re.fullmatch(r"Checked (\d+) (minute|hour)s? ago", checked, re.IGNORECASE)
-            if number not in items or market not in ("LEGO", "eBay") or not price or not age:
-                continue
-            seen = stamp - int(age[1]) * (60 if age[2].lower() == "minute" else 3600)
-            if seen > stamp - MAX_AGE:
-                link = f"https://brickdiscounts.com/sets/{number}/"
-                yield (
-                    seen,
-                    quote_for(
-                        items[number],
-                        market,
-                        price,
-                        link,
-                        "BrickDiscounts · shipping may be included",
-                    ),
-                )
+            if entry := deal_card(card, items, stamp):
+                quotes.append(entry)
+        more = page.select_one('a[rel~="next"]')
+        # Keep the existing two-page fallback for cards without listing buttons.
+        if not more and (page_no > 1 or page.select_one(".deal-cta")):
+            break
+        if more and more.get("href") != f"{BRICKDISCOUNTS}?bd_page={page_no + 1}":
+            raise ValueError("Unexpected BrickDiscounts pagination")
+    else:
+        raise ValueError("Incomplete BrickDiscounts page range")
+
+    screened = set()
+    if any(o.us_shipping is not None for _, o in quotes):
+        try:
+            screened = screened_listings(client)
+        except httpx.HTTPError:
+            pass  # Keep prices, with no seller claims, if the screening page is unavailable.
+    for seen, offer in quotes:
+        if (offer.id, offer.url) in screened:
+            offer.reported_positive_floor = D(98)
+        yield seen, offer
 
 
 def community_offer(source, items, title, url, detail=""):

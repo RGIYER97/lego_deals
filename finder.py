@@ -24,6 +24,7 @@ SORTS = (
     "Recommended",
     "True deal score",
     "Fan rating",
+    "Below typical eBay price",
     "Biggest discount",
     "Most saved",
     "Biggest store gap",
@@ -48,6 +49,9 @@ class Filters:
     thresholds: bool = False
     verified: bool = False
     trusted: bool = False
+    screened: bool = False
+    ebay_low: bool = False
+    shipping_shown: bool = False
     watchlist: bool = False
     tracked_low: bool = False
     min_stars: D = field(default_factory=D)
@@ -93,7 +97,10 @@ class Pick(Discount):
 
     def with_allowance(self, amount):
         """Return a separate view when a search simulates unknown charges."""
-        extra = amount if self.offer.total is None else D(0)
+        # An included US estimate already covers part of the user's shipping allowance.
+        extra = (
+            max(D(0), amount - (self.offer.us_shipping or 0)) if self.offer.total is None else D(0)
+        )
         return self if extra == self.allowance else replace(self, allowance=extra)
 
     @property
@@ -222,7 +229,7 @@ def hidden_sets(db, quotes, now):
 def price_basis(match):
     """Compare like charges so missing shipping can never look like a price cut."""
     offer = match.offer
-    return f"{offer.condition}/{offer.shipping is not None}/{offer.fees is not None}"
+    return f"{offer.condition}/{offer.shipping_basis}/{offer.fees is not None}"
 
 
 @dataclass(frozen=True)
@@ -303,6 +310,9 @@ def shortlist(quotes, cfg, filters=Filters(), watched=()):
             or (filters.thresholds and m.display_cost > cfg.ceiling(item.msrp))
             or (filters.verified and not item.verified)
             or (filters.trusted and not m.result.reliable)
+            or (filters.screened and offer.reported_positive_floor is None)
+            or (filters.shipping_shown and offer.shipping is None and offer.us_shipping is None)
+            or (filters.ebay_low and not m.result.at_ebay_low)
             or (item.stars or 0) < filters.min_stars
             or m.result.score < filters.min_score
             or (filters.tracked_low and not m.at_low)
@@ -355,6 +365,9 @@ def ranking(cfg, sort):
         "Recommended": priority,
         "True deal score": lambda m: -m.result.score,
         "Fan rating": lambda m: -(m.item.stars or 0),
+        "Below typical eBay price": lambda m: (
+            -m.result.ebay_discount if m.result.ebay_discount is not None else D("Infinity")
+        ),
         "Biggest discount": lambda m: -m.display_percent,
         "Most saved": lambda m: -m.display_savings,
         "Biggest store gap": lambda m: -m.gap if m.gap is not None else D("Infinity"),
@@ -434,6 +447,12 @@ def export_picks(groups, cfg, visit):
             "Estimated off percent",
             "Item USD",
             "Shipping USD",
+            "Reported US shipping estimate USD",
+            "Reported positive feedback floor percent",
+            "eBay days tracked",
+            "eBay prior low USD",
+            "eBay median daily low USD",
+            "Below eBay median percent",
             "Fees USD",
             "Delivered USD",
             "Retail USD",
@@ -481,6 +500,12 @@ def export_picks(groups, cfg, visit):
             round(m.display_percent, 2) if m.allowance else None,
             o.price,
             o.shipping,
+            o.us_shipping,
+            o.reported_positive_floor,
+            m.result.ebay_days or None,
+            m.result.ebay_low,
+            m.result.ebay_typical,
+            round(m.result.ebay_discount, 2) if m.result.ebay_discount is not None else None,
             o.fees,
             o.total,
             item.msrp,

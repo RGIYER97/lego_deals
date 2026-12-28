@@ -27,7 +27,7 @@ Double-click **Open LEGO Deal Finder.command**. If the dashboard is already runn
 
 Enter **Missing charges ($)** on Top picks to see which offers stay below retail after checkout. For example, an $8 estimate changes a $30 listing with $4 known shipping and unknown fees to $42. The same estimate leaves a confirmed $34 delivered price unchanged. Enter zero to return to known costs only.
 
-- The estimate applies once per incomplete offer. Cards, budget and savings filters, price sorts and the comparison table use the adjusted cost. **Lowest price** can switch stores when the estimate changes. **Delivered only** always requires actual shipping and fee quotes.
+- The estimate applies once per incomplete offer. When the price already includes a US shipping estimate, only the difference is added. For example, an $8 allowance adds $3 if a $5 shipping estimate is already included. Cards, budget and savings filters, price sorts and the comparison table use the adjusted cost. **Lowest price** can switch stores when the estimate changes. **Delivered only** always requires actual shipping and fee quotes.
 - Saved searches remember this amount. CSV exports keep the estimate separate from reported costs. The checkout calculator starts with the estimate and lets you replace it for an individual quote.
 - Price history, visit changes, seller checks, alerts, deal scores and store gaps continue to use reported amounts. The estimate never changes a stored quote.
 
@@ -56,7 +56,7 @@ This is a single-user local dashboard. Opening Top picks in a fresh browser sess
 
 ### Exploring discounts
 
-Use **Explore discounts** to search below US retail without a watchlist. Filter by theme, budget, discount and piece count. Under **More filters**, set **Store** to eBay, Walmart, Target or another merchant. **Price source** filters by the site that reported the offer. Use **Verified launch MSRP only** for confirmed original prices. Filters apply before the app selects the cheapest match for each set. Use **Compare stores** to see competing offers or **Check more matching sets** to price another batch.
+Use **Explore discounts** to search below US retail without a watchlist. **Known cost** includes reported charges and US shipping estimates. **Item price** compares item amounts before separately identified charges. **Delivered total** requires a full quote. Filter by theme, budget, discount and piece count. Under **More filters**, set **Store** to eBay, Walmart, Target or another merchant. **Price source** filters by the site that reported the offer. Use **Verified launch MSRP only** for confirmed original prices. Filters apply before the app selects the cheapest match for each set. Use **Compare stores** to see competing offers or **Check more matching sets** to price another batch.
 
 Leave **Unconfirmed new** selected to include price reports. The app matches these by set number and displays the catalog name. Verify the set, condition, seller, availability and final price at the linked site. Some reports include shipping. They can trigger a labeled price alert but cannot satisfy a delivered target, qualify for **Best deals** or appear under **Delivered total**.
 
@@ -89,7 +89,7 @@ If .env is missing, copy .env.example to .env in this directory and fill only th
 | [LEGO US Sale](https://www.lego.com/en-us/categories/sales-and-deals) | Checks in-stock US dollar offers on the public sale page. The product link and SKU must match the catalog set. |
 | [BrickDeals.us](https://www.brickdeals.us/) | Checks Amazon, Target, Walmart, Macy's, Scheels, Fleet Farm and HobbyTown separately. Target, Macy's and Scheels use the site's Mavely referral links. Check availability and delivery for your ZIP. |
 | [BrickFact](https://brickfact.com/retailer/walmart-com-55) | Public US pages for Walmart, Best Buy, LEGO and [eBay](https://brickfact.com/retailer/ebay-93). Featured prices link to the comparison page. Seller feedback and delivery still need confirmation. |
-| [BrickDiscounts](https://brickdiscounts.com/) | Public eBay and LEGO offers on the first two pages, checked within 24 hours. Works independently of eBay production access. |
+| [BrickDiscounts](https://brickdiscounts.com/) | Public LEGO and eBay deals across the linked US pages, up to 20 pages per refresh. eBay reports expire after six hours and LEGO reports after 24 hours. Works independently of eBay production access. |
 | [Slickdeals](https://slickdeals.net/newsearch.php?q=lego&searcharea=deals&searchin=first&rss=1) | Public LEGO feed. Community reports can surface stores such as Target and Mercari when a post identifies them. There is no direct inventory scan for those stores. |
 | [BrickPicker](https://brickpicker.com/developers/api) | Optional `BRICKPICKER_KEY` with retail API access. Checks in-stock Walmart prices for up to ten watched sets per run or one set via **Refresh this set**. |
 | [r/legodeal](https://www.reddit.com/r/legodeal/new/) | Automatic checks require authorized Reddit API access. Set `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` and `REDDIT_USERNAME` for the read-only feed. Without those, use **Explore discounts → Import an r/legodeal post** to save a title and full post URL locally. |
@@ -99,6 +99,22 @@ These public retailer pages need no keys. In **Explore discounts → More filter
 Community feeds check posts from the past 24 hours for one catalog number and one US dollar price below retail. They skip ambiguous, expired and conditional offers when identified. Public pages and feeds can change format or go offline. A failed report source may leave its recent prices visible until they expire, but the failed check cannot trigger alerts from them.
 
 The search checks up to 100 recent eBay results plus the first 100 price-sorted results for each of up to 25 watched and 10 rotating sets. It checks details on up to ten candidates per query. Brick Owl and BrickLink check watched sets plus up to 40 rotating sets. BrickEconomy updates up to 15 per run with a 90-record daily budget. These are sampled searches. Service-specific quotas and approvals apply. A failure in one source is shown in the sidebar. Failed live marketplace refreshes clear that source's current quotes. Unconfigured sources never make requests.
+
+### Finding eBay deals without production keys
+
+Start with **Deals → Top picks → Saved searches → Screened eBay lows**. This built-in search selects sets with at least 201 pieces and 30% off catalog retail that match the 98%+ seller feed and are at or below their prior eBay low. It orders them by savings against the median daily low. The settings are editable. **Reset** clears the filters.
+
+Use **Refresh eBay reports** in the sidebar for a focused BrickDiscounts refresh. It updates public eBay and LEGO offers and checks up to eight due price histories. It respects your theme and watchlist settings and skips desktop alerts and other providers. The regular refresh still runs alerts.
+
+**Deals → Top picks → Filters** includes three ways to narrow the results.
+
+- **Shipping quoted or estimated** keeps offers with a shipping quote or an explicit US shipping estimate. BrickDiscounts includes estimated US shipping in its headline total. The app separates the item and shipping amounts and counts shipping once. Check the delivery price to your ZIP, buyer fees, condition and seller before buying. Only confirmed charges can satisfy **Delivered only**.
+- **eBay · reported 98%+ sellers** requires the same set number and eBay listing ID on the [BrickDiscounts seller feed](https://brickdiscounts.com/lego-deals-on-ebay/). This source reports a minimum positive feedback percentage. It supplies no individual seller score or recent comments. These offers earn no seller points and cannot pass **Seller meets my minimums** on this evidence alone.
+- **At or below prior eBay low** compares the reported amount including estimated shipping with the lowest prior daily asking price in a 90-day window. You can also require this under **Alerts → Smart alert rules**. This option limits alerts to qualifying eBay reports. Both comparisons use reported prices before any personal allowance.
+
+Sort by **Below typical eBay price** to see the biggest percentage savings against the median daily low first. Open the offer’s details to see its chart, previous low, median and number of tracked dates. The history comes from [BrickDiscounts set pages](https://brickdiscounts.com/sets/43262/) and covers new, fixed-price eBay listings with estimated US shipping. Sales data takes priority for scoring. Without a sold benchmark, comparable eBay history can earn up to 10 market points at 20% below the median daily low.
+
+The app checks up to eight due histories per refresh. Lookups send public set numbers. **Check eBay history** in the offer details can request a missing comparison. The local cache is checked at most once per day for successful results. Comparisons exclude today, require at least 14 observations and use only data updated within a week. These figures are separate from the local price log.
 
 ### Fan ratings
 
@@ -115,7 +131,7 @@ Sort by **True deal score**, filter on **Minimum true deal score**, or open a ca
 | Factor | Points | How it works |
 | --- | ---: | --- |
 | Retail discount | 30 | Full credit at 50% off. Unverified launch prices receive 65% of the usual points. |
-| Market comparison | 20 | Full credit at 30% below the median of at least ten comparable sales. Without those sales, beating the lowest eligible rival store by 20% earns up to 10 points. Rivals must match condition and known charge coverage. |
+| Market comparison | 20 | Full credit at 30% below the median of at least ten comparable sales. Without those sales, savings of 20% against the historical eBay median daily low, or the lowest eligible rival store when history is unavailable, earn up to 10 points. Rivals must match condition and known charge coverage. |
 | Seller | 20 | Positive percentage and feedback volume relative to your minimums. Missing evidence and flagged sellers earn zero. |
 | Prior low | 15 | Compares with the previous 180-day low for the same condition, using item prices when delivery is incomplete. |
 | Shipping and fees | 10 | Full credit for confirmed zero charges. No credit if either charge is unknown or combined charges reach 20% of item price. |
@@ -130,7 +146,7 @@ Sort by **True deal score**, filter on **Minimum true deal score**, or open a ca
 - Exact number, name and LEGO brand evidence are required. Missing quotes, extreme discounts of 70% or more, suspicious title text, known protection exclusions and weak seller ratings go to review. A counterfeit complaint or repeated complaints in a category trigger review. Buyer comments are checked using keywords. Raw comment text is not stored.
 - eBay uses the lowest quoted non-pickup shipping option and any additional fees reported. An absent additional-fees list is treated as no separately reported fee on domestic eBay purchases. Verify actual fees and delivery at checkout. Other live sources without a ZIP quote require manual checking.
 - Ten or more comparable sales are needed to rank against the item-only median. Comparing delivered costs against that median is conservative. An exceptional deal saves 35% against MSRP and 15% against the median. Great saves 10% against the median. Good beats the median. Limited history qualifies on MSRP alone. BrickLink benchmarks expire after six hours.
-- Manual checks, comparison prices and feed reports expire in 24 hours. Direct marketplace quotes expire in five hours. The chart retains up to 180 days of observed matching prices, pruned during refresh. Conditions have separate histories.
+- Manual checks, comparison prices and most feed reports expire in 24 hours. BrickDiscounts eBay reports expire in six hours. Direct marketplace quotes expire in five hours. The chart retains up to 180 days of observed matching prices, pruned during refresh. Conditions have separate histories.
 
 ### Watchlist progress
 

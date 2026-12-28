@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 from pydantic import TypeAdapter
 
 import discovery
+import ebay_history
 import ratings
 import sources
 from deals import GRADES, Benchmark, D, Offer, Result, Set, Settings, evaluate, issues
@@ -49,6 +50,7 @@ def connect(path=None):
     db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS ebay_history(number TEXT PRIMARY KEY, checked INTEGER, points TEXT);
     CREATE TABLE IF NOT EXISTS fan_cache(provider TEXT, scope TEXT, checked INTEGER, payload TEXT,
       PRIMARY KEY(provider,scope));
     CREATE TABLE IF NOT EXISTS catalog(number TEXT PRIMARY KEY, doc TEXT, enriched INTEGER DEFAULT 0);
@@ -257,6 +259,7 @@ def listings(db, cfg, stamp=None):
         rates[item.theme].append(item.msrp / item.pieces)
     themes = {theme: median(values) for theme, values in rates.items() if len(values) >= 2}
     lows = {}
+    ebay_windows = ebay_history.windows(db, stamp)
     result = []
     for key, number, origin, zipcode, seen, doc in db.execute("SELECT * FROM offers"):
         item = items[number]
@@ -272,6 +275,8 @@ def listings(db, cfg, stamp=None):
             prices = observations(db, number, o.condition, seen - 1, basis)
             lows[lookup] = min((p for _, p in prices), default=None)
         r = evaluate(item, o, cfg, b, lows[lookup], themes.get(item.theme))
+        if o.market == "eBay" and o.us_shipping is not None and number in ebay_windows:
+            ebay_history.compare(r, o, ebay_windows[number])
         # The official sale feed verifies the storefront, but supplies no buyer feedback.
         if origin == "LEGO US Sale" and o.market == "LEGO" and r.reliability == "Unknown":
             r.reliability = "LEGO direct"
@@ -294,6 +299,8 @@ def listings(db, cfg, stamp=None):
 
 
 def lifetime(offer, origin):
+    if origin == "BrickDiscounts" and offer.market == "eBay":
+        return discovery.EBAY_MAX_AGE
     if origin in discovery.PROVIDERS:
         return discovery.MAX_AGE
     return DAY if origin == "Manual" or offer.market == "Amazon" else 5 * HOUR
@@ -346,7 +353,7 @@ def comparable_prices(entries, now, cfg):
             or not item.msrp * D(".30") < offer.known_cost < item.msrp
         ):
             continue
-        key = (item.number, offer.condition, offer.shipping is not None, offer.fees is not None)
+        key = (item.number, offer.condition, offer.shipping_basis, offer.fees is not None)
         stores = groups[key]
         stores[offer.market] = min(offer.known_cost, stores.get(offer.market, offer.known_cost))
         eligible.append((entry, stores))
@@ -420,6 +427,7 @@ def discounts(
     now,
     *,
     delivered,
+    use_known_cost=False,
     percent=0,
     budget=None,
     savings=0,
@@ -444,7 +452,7 @@ def discounts(
             continue
         if (qualified and not result.qualifies) or result.score < min_score:
             continue
-        price = offer.total if delivered else offer.price
+        price = offer.total if delivered else (offer.known_cost if use_known_cost else offer.price)
         if pricing and offer.known_cost > pricing.ceiling(item.msrp):
             continue
         if price is None or price >= item.msrp or (budget is not None and price > budget):
@@ -496,7 +504,7 @@ def alert_checks(entries, watched, item_limits, stamp, rules, *, preview):
                 continue
         elif seen != stamp and not (
             (origin in discovery.PROVIDERS or offer.market == "Amazon")
-            and stamp - DAY <= seen <= stamp
+            and stamp - lifetime(offer, origin) <= seen <= stamp
         ):
             continue
         if (
@@ -531,6 +539,10 @@ def alert_checks(entries, watched, item_limits, stamp, rules, *, preview):
             blockers.append("Delivery cost missing")
         if rules.reliable_only and not result.reliable:
             blockers.append("Seller minimums unconfirmed")
+        if rules.ebay_low_only and not result.at_ebay_low:
+            blockers.append(
+                "Above prior eBay low" if result.ebay_days else "No comparable eBay history"
+            )
         if rules.qualified_only and not result.qualifies:
             blockers.append("Outside Best deals")
         if result.score < rules.min_score:
@@ -646,6 +658,8 @@ def notify(db, entries, watched, stamp):
         percent = 100 * (item.msrp - price) / item.msrp
         if offer.total is None and price != offer.price:
             basis = "known cost · confirm remaining charges"
+        if offer.us_shipping is not None:
+            basis = f"including ${offer.us_shipping:.2f} estimated US shipping · confirm fees"
         summary = (
             f"{trigger} · {item.number} {item.name} · {item.pieces:,} pieces · {percent:.1f}% off · "
             f"${price:.2f} {basis} · ${item.msrp:.2f} {reference} · {offer.market} · "
@@ -656,6 +670,8 @@ def notify(db, entries, watched, stamp):
         if limit:
             summary += f" · {key[2]} target ${limit:.2f}"
         summary += f" · Deal {result.score}/100 · Seller {result.reliability}"
+        if result.at_ebay_low:
+            summary += f" · At or below prior eBay low (${result.ebay_low:.2f} over {result.ebay_days} days tracked)"
         if item.stars:
             summary += f" · ★ {item.stars}/5"
         if result.reasons:
@@ -712,10 +728,12 @@ def refresh_amazon(db, client, items, zipcode, stamp, only=None):
         status(db, "Amazon via Brickset", f"{scope}{len(discounts)} matching discounts · past 24h")
 
 
-def refresh_reports(db, client, items, watched_items, zipcode, stamp, only=None):
+def refresh_reports(db, client, items, watched_items, zipcode, stamp, only=None, *, provider=None):
     catalog_scope = {item.number: item for item in items}
     refreshed = set()
     for name, fetch in discovery.PROVIDERS.items():
+        if provider and name != provider:
+            continue
         if not sources.ready(name):
             with db:
                 status(db, name, "Credentials needed")
@@ -732,7 +750,7 @@ def refresh_reports(db, client, items, watched_items, zipcode, stamp, only=None)
         quotes = {}
         try:
             for seen, offer in fetch(client, scope, stamp):
-                if offer.id not in scope or not stamp - discovery.MAX_AGE < seen <= stamp:
+                if offer.id not in scope or not stamp - lifetime(offer, name) < seen <= stamp:
                     continue
                 key = (offer.market, offer.id)
                 if key not in quotes or seen > quotes[key][0]:
@@ -750,6 +768,14 @@ def refresh_reports(db, client, items, watched_items, zipcode, stamp, only=None)
             with db:
                 status(db, name, "Failed · " + sources.message(exc))
             continue
+        if name == "BrickDiscounts":
+            watched = {item.number for item in watched_items}
+            with_shipping = [o for _, o in quotes.values() if o.us_shipping is not None]
+            with_shipping.sort(key=lambda o: (o.id not in watched, o.known_cost / scope[o.id].msrp))
+            if with_shipping:
+                info = ebay_history.refresh(db, client, [o.id for o in with_shipping], stamp)
+                with db:
+                    status(db, "eBay price history", info)
         with db:
             if only or name == "BrickPicker":
                 db.executemany(
@@ -762,6 +788,40 @@ def refresh_reports(db, client, items, watched_items, zipcode, stamp, only=None)
                 refreshed.add(key_for(offer, name))
             status(db, name, scope_label(only) + f"{len(quotes)} reported prices")
     return refreshed
+
+
+def refresh_brickdiscounts(db):
+    """Update public US reports without sending desktop alerts or querying other marketplaces."""
+    cfg = settings(db)
+    if not cfg.zip_code:
+        return "Set your ZIP in Settings first."
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (HOME / "refresh.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "Another refresh is already running."
+        watched = watchlist(db)
+        items = [
+            item
+            for item in catalog(db).values()
+            if item.number in watched or not cfg.themes or item.theme in cfg.themes
+        ]
+        if not items:
+            return "No sets match your selected themes."
+        with httpx.Client(
+            timeout=15, headers={"User-Agent": "PersonalLEGODealFinder/1.0"}
+        ) as client:
+            refresh_reports(
+                db,
+                client,
+                items,
+                [item for item in items if item.number in watched],
+                cfg.zip_code,
+                int(time()),
+                provider="BrickDiscounts",
+            )
+        return db.execute("SELECT status FROM runs WHERE source='BrickDiscounts'").fetchone()[0]
 
 
 def sync(db, only=None):

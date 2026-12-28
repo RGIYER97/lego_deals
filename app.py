@@ -6,7 +6,7 @@ import subprocess
 import sys
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal as D
 from html import escape
 from io import StringIO
@@ -18,6 +18,8 @@ import plotly.graph_objects as go
 import streamlit as st
 from pydantic import ValidationError
 
+import discovery
+import ebay_history
 import finder
 import ratings
 import schedule
@@ -178,6 +180,8 @@ def show_result(item, o, r, b, origin, seen, cfg):
                     else ("Reported price" if o.condition == "Unconfirmed new" else "Item price")
                 )
                 st.subheader(money(o.known_cost))
+                if o.us_shipping is not None:
+                    st.text(f"Includes {money(o.us_shipping)} US shipping estimate")
                 st.caption(shipping_note(item, o.known_cost, cfg))
             else:
                 st.caption("Delivered · pre-tax")
@@ -437,7 +441,11 @@ def explain_score(pick):
             points = r.points[name]
             label = f"{points}/{maximum}" if points is not None else "No data"
             st.progress(int(100 * (points or 0) / maximum), text=f"{name} · {label}")
-        if r.comparison_store:
+        if r.comparison_store == "eBay history":
+            st.caption(
+                "Market comparison uses the median of daily eBay asking-price lows including estimated shipping. It earns up to 10 points."
+            )
+        elif r.comparison_store:
             st.caption(
                 f"Using {r.comparison_store} as the comparable asking price. Store comparisons earn at most 10 market points."
             )
@@ -451,6 +459,64 @@ def explain_score(pick):
             )
 
 
+def ebay_details(pick, demo):
+    """Keep third-party estimates separate from actual shipping and buyer feedback."""
+    o = pick.offer
+    if o.us_shipping is None:
+        return
+    r = pick.result
+    n = pick.item.number
+    with st.expander("eBay asking prices · prior 90 days", expanded=True):
+        st.caption(
+            f"[BrickDiscounts]({ebay_history.set_url(n)}) tracks daily lows for new, fixed-price listings including estimated US shipping. Check seller, contents, condition, fees and shipping to your ZIP."
+        )
+        if o.reported_positive_floor is not None:
+            st.caption(
+                f"This exact listing also appeared in the [98%+ seller feed]({discovery.EBAY_DEALS}). The source does not supply the seller’s exact rating or feedback score."
+            )
+        if r.ebay_days:
+            cols = st.columns(3)
+            cols[0].metric("Current incl. US estimate", money(o.known_cost))
+            cols[1].metric("Prior low", money(r.ebay_low))
+            cols[2].metric("Median daily low", money(r.ebay_typical))
+            st.text(
+                f"{abs(r.ebay_discount):.1f}% {'below' if r.ebay_discount >= 0 else 'above'} the typical daily low · {r.ebay_days} observed days · excludes today"
+            )
+            with closing(t.connect()) as db:
+                points = ebay_history.windows(db, int(time())).get(n, {})
+            if points:
+                days = range(min(points), max(points) + 1)
+                chart = go.Figure(
+                    go.Scatter(
+                        x=[datetime.fromtimestamp(day * t.DAY, UTC).date() for day in days],
+                        y=[float(points[day]) if day in points else None for day in days],
+                        connectgaps=False,
+                        mode="lines+markers",
+                        line_color="#006354",
+                        hovertemplate="%{x} · $%{y:.2f}<extra></extra>",
+                    )
+                )
+                chart.add_hline(
+                    y=float(o.known_cost), line_dash="dot", annotation_text="Current offer"
+                )
+                chart.update_layout(
+                    height=190, yaxis_tickprefix="$", margin={"l": 15, "r": 15, "t": 20, "b": 15}
+                )
+                st.plotly_chart(chart, width="stretch", key="ebay_chart_" + n)
+        elif not demo:
+            st.caption("At least 14 observed days and a recent quote are needed to compare prices.")
+            if st.button("Check eBay history", key="check_ebay_history_" + n):
+                with (
+                    closing(t.connect()) as db,
+                    httpx.Client(headers={"User-Agent": "PersonalLEGODealFinder/1.0"}) as client,
+                ):
+                    now = int(time())
+                    report = ebay_history.refresh(db, client, [n], now, limit=1)
+                    if n in ebay_history.windows(db, now):
+                        st.rerun()
+                    st.caption(f"History unavailable or too short · {report}")
+
+
 def finder_card(group, cfg, photos, visit):
     m = group[0]
     item, offer = m.item, m.offer
@@ -459,6 +525,8 @@ def finder_card(group, cfg, photos, visit):
         status = "Qualifies"
     elif complete:
         status = "Delivered · review"
+    elif offer.us_shipping is not None:
+        status = f"Incl. {money(offer.us_shipping)} US shipping est."
     elif offer.shipping is None and offer.fees is None:
         status = "Check shipping & fees"
     else:
@@ -480,6 +548,12 @@ def finder_card(group, cfg, photos, visit):
         label = f"At {basis.lower()} low" if m.at_low else f"{basis} low {money(low)}"
         style = "pick-good" if m.at_low else ""
         history_tag = f'<span class="{style}">{label} · {len(m.daily_lows)} dates tracked</span>'
+    if m.result.ebay_days:
+        delta = m.result.ebay_discount
+        typical = f"{abs(delta):.1f}% {'below' if delta >= 0 else 'above'} typical"
+        label = "At eBay low" if m.result.at_ebay_low else f"Low {money(m.result.ebay_low)}"
+        style = "pick-good" if m.result.at_ebay_low else ""
+        history_tag = f'<span class="{style}">{label}</span> · {typical}'
     estimate = (
         f'<div class="pick-details pick-check">{money(m.price)} known + {money(m.allowance)} estimated</div>'
         if m.allowance
@@ -527,7 +601,9 @@ def inspect_pick(group, cfg, demo, history, visit):
                 **({"With estimate": float(m.display_cost)} if estimated else {}),
                 "Known cost": float(m.price),
                 "Off": float(m.display_percent),
-                "Shipping": money(offer.shipping),
+                "Shipping": money(offer.shipping)
+                if offer.us_shipping is None
+                else f"{money(offer.us_shipping)} US est.",
                 "Fees": money(offer.fees),
                 "Condition": t.advertised_condition(offer, m.origin),
                 "Deal score": m.result.score,
@@ -568,6 +644,10 @@ def inspect_pick(group, cfg, demo, history, visit):
     left, right = st.columns(2)
     with left:
         st.markdown(f"**{selected} · {money(pick.price)}**")
+        if offer.us_shipping is not None:
+            st.text(
+                f"{money(offer.price)} item + {money(offer.us_shipping)} US shipping estimate · confirm fees"
+            )
         if visit and visit.drop(pick):
             st.text(
                 f"Previously {money(visit.previous(pick))} · down {money(visit.drop(pick))} ({visit.drop(pick, percent=True):.1f}%)"
@@ -590,7 +670,7 @@ def inspect_pick(group, cfg, demo, history, visit):
         feedback = (
             f"{offer.positive}% positive"
             if offer.positive is not None
-            else "Positive rating unknown"
+            else "Exact positive rating unknown"
         )
         if offer.feedback is not None:
             feedback += f" · Feedback score {offer.feedback:,}"
@@ -616,6 +696,7 @@ def inspect_pick(group, cfg, demo, history, visit):
             st.caption(
                 "Strong requires at least 99.5% positive, 500 feedback and 10 recent buyer comments checked, plus your seller minimums."
             )
+    ebay_details(pick, demo)
     explain_score(pick)
     rating_details(item, demo)
     price_timeline(pick)
@@ -672,6 +753,9 @@ def apply_search(filters):
         find_saved=filters.savings,
         find_verified=filters.verified,
         find_seller=filters.trusted,
+        find_screened=filters.screened,
+        find_shipping_shown=filters.shipping_shown,
+        find_ebay_low=filters.ebay_low,
         find_tracked_low=filters.tracked_low,
         find_min_score=filters.min_score,
         find_min_stars=float(filters.min_stars),
@@ -680,6 +764,25 @@ def apply_search(filters):
 
 def search_library(slot, db, filters, quotes, cfg, watched, visit):
     with slot.popover("Saved searches", icon=":material/bookmarks:"):
+        preset = finder.Filters(
+            percent=t.MIN_ALERT_DISCOUNT,
+            pieces=t.MIN_ALERT_PIECES,
+            screened=True,
+            ebay_low=True,
+            sort="Below typical eBay price",
+        )
+        count = len(finder.shortlist(quotes, cfg, preset, watched))
+        st.button(
+            f"Screened eBay lows ({count:,})",
+            key="screened_lows",
+            width="stretch",
+            on_click=apply_search,
+            args=(preset,),
+        )
+        st.caption(
+            "201+ pieces · 30%+ off retail · reported 98%+ sellers · at or below the prior eBay low including estimated shipping. Confirm seller and checkout costs."
+        )
+        st.divider()
         with st.form("save_search"):
             name = st.text_input(
                 "Name this search", max_chars=60, placeholder="Star Wars under $100"
@@ -797,12 +900,12 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         step=1.0,
         format="%.2f",
         key="find_allowance",
-        help="Try a combined shipping and fee estimate for each incomplete quote. Enter zero to use only known costs. Complete delivered quotes stay unchanged.",
+        help="Set a combined allowance for missing costs. If a US shipping estimate is already included, only the difference is added. Complete quotes stay unchanged.",
     )
     allowance = cents(allowance)
     if allowance:
         st.caption(
-            f"Estimates add {money(allowance)} once to each incomplete offer. Budget, savings filters and price sorts use this estimate. Scores, store gaps, history and alerts use reported costs."
+            f"Allowing {money(allowance)} for missing charges. Included US shipping estimates count toward this amount. Scores, history and alerts use reported costs."
         )
     sort = order.selectbox(
         "Sort by",
@@ -855,6 +958,21 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
             key="find_min_stars",
             help="Zero includes sets with no fan rating.",
         )
+        shipping_shown = st.checkbox(
+            "Shipping quoted or estimated",
+            key="find_shipping_shown",
+            help="Includes published US estimates. Delivered only still requires a complete checkout quote.",
+        )
+        screened = st.checkbox(
+            "eBay · reported 98%+ sellers",
+            key="find_screened",
+            help="Exact listing matches in BrickDiscounts’ screened feed. Seller meets my minimums still requires actual feedback details.",
+        )
+        ebay_low = st.checkbox(
+            "At or below prior eBay low",
+            key="find_ebay_low",
+            help="Includes estimated shipping. Requires at least 14 days of daily lows in the prior 90 days.",
+        )
         tracked_low = st.checkbox(
             "At tracked low",
             key="find_tracked_low",
@@ -890,6 +1008,9 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         watchlist="Watchlist" in pills,
         verified=verified,
         trusted=trusted,
+        screened=screened,
+        shipping_shown=shipping_shown,
+        ebay_low=ebay_low,
         tracked_low=tracked_low,
         min_score=min_score,
         min_stars=D(str(min_stars)),
@@ -897,6 +1018,17 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
     )
     if not demo:
         search_library(library, db, filters, quotes, cfg, watched, visit)
+    if filters.screened or filters.ebay_low:
+        st.caption(
+            " · ".join(
+                label
+                for active, label in [
+                    (filters.screened, "eBay · 98%+ feedback reported by BrickDiscounts"),
+                    (filters.ebay_low, "At or below prior eBay low with estimated US shipping"),
+                ]
+                if active
+            )
+        )
     groups = finder.shortlist(quotes, cfg, filters, watched)
     if not groups:
         if not quotes and hidden:
@@ -906,6 +1038,14 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         ):
             st.info(
                 "No matches after allowing for missing charges. Lower the estimate or set it to zero to see reported prices."
+            )
+        elif filters.screened and filters.trusted:
+            st.info(
+                "A reported 98% minimum alone cannot verify your seller thresholds. Clear one of the seller filters to see more offers."
+            )
+        elif filters.ebay_low:
+            st.info(
+                "No matching eBay listing is at its prior low with enough history. Open an eBay listing’s details to check its history."
             )
         elif filters.tracked_low:
             st.info(
@@ -1186,12 +1326,18 @@ def import_reddit_post(db, items, cfg):
 
 def explore(db, items, cfg, demo):
     basis = st.radio(
-        "Compare against US retail", ["Item price", "Delivered total"], horizontal=True
+        "Compare against US retail",
+        ["Known cost", "Item price", "Delivered total"],
+        horizontal=True,
     )
     delivered = basis == "Delivered total"
     if delivered:
         st.caption(
             "Includes known shipping and mandatory fees before tax. Quotes with missing charges are excluded."
+        )
+    elif basis == "Known cost":
+        st.caption(
+            "Includes reported shipping, US shipping estimates and known fees. Check the final cost at checkout."
         )
     else:
         st.caption(
@@ -1272,6 +1418,7 @@ def explore(db, items, cfg, demo):
         candidates,
         now,
         delivered=delivered,
+        use_known_cost=basis == "Known cost",
         percent=percent,
         budget=D(str(budget)) if budget is not None else None,
         savings=saved,
@@ -1305,6 +1452,14 @@ def explore(db, items, cfg, demo):
             else None,
             "Seller": m.offer.seller or None,
             "Feedback count": m.offer.feedback_count,
+            "US ship. estimate": float(m.offer.us_shipping)
+            if m.offer.us_shipping is not None
+            else None,
+            **(
+                {"Item price": float(m.offer.price)}
+                if basis == "Known cost"
+                else {"Known cost": float(m.offer.known_cost)}
+            ),
             "Fan stars": fan_label(m.item),
             "Seller reliability": m.result.reliability,
             "US retail": float(m.item.msrp),
@@ -1330,7 +1485,15 @@ def explore(db, items, cfg, demo):
         column_config={
             **{
                 name: st.column_config.NumberColumn(format="$%.2f")
-                for name in (basis, "Save", "US retail", "Room for fees")
+                for name in (
+                    basis,
+                    "Save",
+                    "US retail",
+                    "Room for fees",
+                    "Known cost",
+                    "Item price",
+                    "US ship. estimate",
+                )
             },
             "Off": st.column_config.NumberColumn(format="%.1f%%"),
             "Offer": st.column_config.LinkColumn(display_text="Open"),
@@ -1341,7 +1504,7 @@ def explore(db, items, cfg, demo):
     )
     match = next(m for m in matches if m.item.number == n)
     if match.offer.total is None:
-        st.write(shipping_note(match.item, match.offer.price, cfg))
+        st.write(shipping_note(match.item, match.offer.known_cost, cfg))
     if match.result.reasons:
         st.caption(" · ".join(match.result.reasons))
     st.button("Compare stores", on_click=open_comparison, args=(n,))
@@ -1406,13 +1569,20 @@ def checker(db, items, cfg):
                             t.save_item(db, verified)
                         st.rerun()
     st.caption(
-        shipping_note(item, prior.price, cfg)
+        shipping_note(item, prior.known_cost, cfg)
         if prior
         else f"Delivered price ceiling {money(cfg.ceiling(item.msrp))}"
     )
+    if prior and prior.us_shipping is not None:
+        st.caption(
+            f"The reported price includes {money(prior.us_shipping)} estimated US shipping. Enter the actual shipping quote and fees below."
+        )
     with st.form("quote-" + n + (t.manual_id(prior.market, prior.url) if prior else "")):
         title = st.text_input("Listing title exactly as advertised")
-        url = st.text_input("Listing URL (https://)")
+        url = st.text_input(
+            "Listing URL (https://)",
+            value=prior.url if prior and prior.us_shipping is not None else "",
+        )
         a, b, c = st.columns(3)
         markets = get_args(Market)
         market = a.selectbox(
@@ -1719,7 +1889,13 @@ def show_watchlist(db, items, cfg, watched):
                     st.caption(f"Deal {check.result.score}/100 · Seller {check.result.reliability}")
             with price:
                 if check:
-                    basis = "delivered" if o.total is not None else "known cost"
+                    basis = (
+                        "delivered"
+                        if o.total is not None
+                        else (
+                            "incl. US shipping est." if o.us_shipping is not None else "known cost"
+                        )
+                    )
                     st.markdown(f"**{money(o.known_cost)}** {basis}")
                     if check.matches:
                         st.success("Matches now")
@@ -1843,6 +2019,10 @@ def compare_stores(db, items, cfg, demo):
                 "Feedback count": offer.feedback_count,
                 "Item": float(offer.price),
                 "Shipping": float(offer.shipping) if offer.shipping is not None else None,
+                "US ship. estimate": float(offer.us_shipping)
+                if offer.us_shipping is not None
+                else None,
+                "Known cost": float(offer.known_cost),
                 "Fees": float(offer.fees) if offer.fees is not None else None,
                 "Delivered": float(offer.total) if offer.total is not None else None,
                 "Source": t.price_source(offer, origin),
@@ -1863,7 +2043,14 @@ def compare_stores(db, items, cfg, demo):
             column_config={
                 **{
                     k: st.column_config.NumberColumn(format="$%.2f")
-                    for k in ("Item", "Shipping", "Fees", "Delivered")
+                    for k in (
+                        "Item",
+                        "Shipping",
+                        "US ship. estimate",
+                        "Known cost",
+                        "Fees",
+                        "Delivered",
+                    )
                 },
                 "Link": st.column_config.LinkColumn(display_text="Open"),
             },
@@ -1959,6 +2146,11 @@ def alert_controls(db, cfg):
         watched = a.checkbox("Watchlist only", rules.watched_only)
         delivered = b.checkbox("Delivered prices only", rules.delivered_only)
         reliable = c.checkbox("Seller meets my minimums", rules.reliable_only)
+        ebay_low = c.checkbox(
+            "At or below prior eBay low",
+            rules.ebay_low_only,
+            help="Only eBay reports with a US shipping estimate and at least 14 daily observations can match.",
+        )
         qualified = a.checkbox("Best deals only", rules.qualified_only)
         sellers = b.checkbox("Lower price from a different seller", rules.seller_changes)
         st.caption(
@@ -1975,6 +2167,7 @@ def alert_controls(db, cfg):
                 watched_only=watched,
                 delivered_only=delivered,
                 reliable_only=reliable,
+                ebay_low_only=ebay_low,
                 qualified_only=qualified,
                 seller_changes=sellers,
             )
@@ -1992,7 +2185,9 @@ def alert_controls(db, cfg):
                         "Set": f"{i.number} · {i.name}",
                         "Store": o.market,
                         "Known cost": float(o.known_cost),
-                        "Delivery": "Confirmed" if o.total is not None else "Check charges",
+                        "Delivery": "Confirmed"
+                        if o.total is not None
+                        else ("US estimate" if o.us_shipping is not None else "Check charges"),
                         "Deal score": r.score,
                         "Fan stars": fan_label(i),
                         "Seller": r.reliability,
@@ -2184,6 +2379,18 @@ def main():
                     with st.spinner("Checking marketplaces…"):
                         schedule.refresh(db)
                     st.rerun()
+                if st.button(
+                    "Refresh eBay reports",
+                    width="stretch",
+                    disabled=not cfg.zip_code,
+                    help="Check BrickDiscounts for eBay and LEGO prices and recent eBay history. Skips other providers and notifications.",
+                ):
+                    with st.spinner("Checking BrickDiscounts…"):
+                        report = t.refresh_brickdiscounts(db)
+                    st.session_state["brickdiscounts_status"] = report
+                    st.rerun()
+                if report := st.session_state.pop("brickdiscounts_status", None):
+                    st.caption(f"BrickDiscounts · {report}")
                 if not cfg.zip_code:
                     st.info("Set your delivery ZIP in Settings for live quotes.")
                 if not sources.ready("Brick Owl") and (
