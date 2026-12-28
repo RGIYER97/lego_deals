@@ -9,6 +9,7 @@ from collections import defaultdict
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import ROUND_FLOOR
 from hashlib import sha256
 from pathlib import Path
 from statistics import median
@@ -35,7 +36,10 @@ MIN_ALERT_DISCOUNT = 30
 
 
 def alert_ceiling(item, rules):
-    return min(item.msrp * (100 - rules.min_off) / 100, item.msrp - rules.savings)
+    # A match needs a real discount. Never round a fractional ceiling up by a cent.
+    return min(
+        item.msrp * (100 - rules.min_off) / 100, item.msrp - max(rules.savings, D(".01"))
+    ).quantize(D(".01"), rounding=ROUND_FLOOR)
 
 
 def connect(path=None):
@@ -455,24 +459,37 @@ def discounts(
     return sorted(best.values(), key=lambda match: -match.percent)
 
 
-def best_target_prices(entries, watched, item_limits, stamp, rules, *, preview=False):
-    best = {}
+@dataclass(frozen=True)
+class AlertCheck:
+    offer: Offer
+    result: Result
+    origin: str
+    seen: int
+    basis: str
+    limit: D | None
+    gap: D
+    blockers: tuple[str, ...]
+    price_conflict: str = ""
+
+    @property
+    def matches(self):
+        return not self.blockers and self.gap == 0
+
+    @property
+    def priority(self):
+        return (
+            bool(self.blockers or self.price_conflict),
+            self.gap,
+            self.offer.known_cost,
+            -self.result.score,
+            -self.seen,
+        )
+
+
+def alert_checks(entries, watched, item_limits, stamp, rules, *, preview):
+    """Evaluate each applicable target. The watchlist can also explain non-price blockers."""
     for item, offer, result, _, origin, seen in entries:
-        if (
-            (origin != "Live" and origin not in discovery.PROVIDERS)
-            or item.pieces < rules.min_pieces
-            or (rules.watched_only and item.number not in watched)
-            or (rules.delivered_only and offer.total is None)
-            or (rules.reliable_only and not result.reliable)
-            or (rules.qualified_only and not result.qualifies)
-            or result.risky
-            or offer.protected is False
-            or offer.known_cost <= item.msrp * D(".30")
-            or result.score < rules.min_score
-            or (item.stars or 0) < rules.min_stars
-            or not offer.active
-            or not offer.fixed
-        ):
+        if origin != "Live" and origin not in discovery.PROVIDERS:
             continue
         if preview:
             if not stamp - lifetime(offer, origin) <= seen <= stamp:
@@ -482,11 +499,16 @@ def best_target_prices(entries, watched, item_limits, stamp, rules, *, preview=F
             and stamp - DAY <= seen <= stamp
         ):
             continue
-        if offer.condition == "Unknown" or issues(item, offer.title, offer.condition):
-            continue
         if (
-            "Condition outside preferences" in result.reasons
+            not offer.active
+            or not offer.fixed
+            or offer.condition == "Unknown"
+            or issues(item, offer.title, offer.condition)
+            or "Condition outside preferences" in result.reasons
             or "Recheck destination ZIP" in result.reasons
+            or result.risky
+            or offer.protected is False
+            or offer.known_cost <= item.msrp * D(".30")
         ):
             continue
         if (
@@ -500,24 +522,71 @@ def best_target_prices(entries, watched, item_limits, stamp, rules, *, preview=F
         item_limit = item_limits.get(item.number)
         price = offer.known_cost
         ceiling = alert_ceiling(item, rules)
-        # Explicit targets can narrow the catalog rule. Unknown delivery costs
-        # can satisfy an item target, never a delivered target.
+        blockers = []
+        if item.pieces < rules.min_pieces:
+            blockers.append(f"Needs {rules.min_pieces:,}+ pieces")
+        if rules.watched_only and item.number not in watched:
+            blockers.append("Watchlist only")
+        if rules.delivered_only and offer.total is None:
+            blockers.append("Delivery cost missing")
+        if rules.reliable_only and not result.reliable:
+            blockers.append("Seller minimums unconfirmed")
+        if rules.qualified_only and not result.qualifies:
+            blockers.append("Outside Best deals")
+        if result.score < rules.min_score:
+            blockers.append(f"Deal score below {rules.min_score}")
+        if (item.stars or 0) < rules.min_stars:
+            blockers.append(
+                f"Fan rating below {rules.min_stars:g}" if item.stars else "Fan rating missing"
+            )
+        # A saved item target can still match if the delivered price is unavailable.
         limits = []
-        if delivered and offer.total is not None:
-            limits.append(("delivered", delivered, offer.total))
+        if delivered:
+            limits.append(("delivered", delivered, price))
         if item_limit:
             limits.append(("item", item_limit, offer.price))
-        if not delivered and not item_limit:
+        if not limits:
             limits.append(("catalog", None, price))
         for basis, limit, target_price in limits:
-            condition = "Sealed" if offer.condition == "Unconfirmed new" else offer.condition
-            key = (item.number, condition, basis)
-            meets = (
-                price < item.msrp and price <= ceiling and (limit is None or target_price <= limit)
+            reasons = list(blockers)
+            if basis == "delivered" and offer.total is None and not rules.delivered_only:
+                reasons.append("Delivery cost missing")
+            gap = max(D(0), price - ceiling, target_price - limit if limit is not None else D(0))
+            conflict = ""
+            if price - gap <= item.msrp * D(".30"):
+                conflict = "Target conflicts with the 70% discount exclusion"
+            elif gap >= offer.price:
+                conflict = "Known charges leave no room for the item price"
+            yield (
+                item,
+                AlertCheck(
+                    offer, result, origin, seen, basis, limit, gap, tuple(reasons), conflict
+                ),
             )
-            rank = (not meets, price, -result.score)
-            if key not in best or rank < best[key][0]:
-                best[key] = rank, limit, item, offer, result, origin
+
+
+def best_target_prices(entries, watched, item_limits, stamp, rules, *, preview=False):
+    best = {}
+    for item, check in alert_checks(entries, watched, item_limits, stamp, rules, preview=preview):
+        # A price miss rearms alerts. Missing information must not rearm them.
+        if check.blockers:
+            continue
+        offer = check.offer
+        condition = "Sealed" if offer.condition == "Unconfirmed new" else offer.condition
+        key = (item.number, condition, check.basis)
+        rank = (not check.matches, offer.known_cost, -check.result.score)
+        if key not in best or rank < best[key][0]:
+            best[key] = rank, check.limit, item, offer, check.result, check.origin
+    return best
+
+
+def watch_progress(entries, watched, item_limits, stamp, rules):
+    """Prefer a match, then the smallest required price drop, then a blocked quote."""
+    best = {}
+    relevant = (entry for entry in entries if entry[0].number in watched)
+    for item, check in alert_checks(relevant, watched, item_limits, stamp, rules, preview=True):
+        if item.number not in best or check.priority < best[item.number].priority:
+            best[item.number] = check
     return best
 
 

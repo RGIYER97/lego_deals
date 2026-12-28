@@ -1,0 +1,218 @@
+import csv
+from contextlib import closing
+from io import StringIO
+from time import time
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+import finder as f
+import tracker as t
+from deals import AlertRules, D, Offer, Settings, evaluate
+
+CFG = Settings(zip_code="10001")
+NOW = 1800000000
+
+
+@pytest.fixture
+def db():
+    with closing(t.connect(":memory:")) as db:
+        t.save_config(db, CFG)
+        yield db
+
+
+def quote(db, price, market="Amazon", stamp=NOW, origin="Live", **extra):
+    item = t.catalog(db)["10316"]
+    values = {
+        "id": market,
+        "market": market,
+        "title": "LEGO 10316 Rivendell sealed",
+        "price": price,
+        "condition": "Sealed",
+        "domestic": True,
+    }
+    offer = Offer(**{**values, **extra})
+    return item, offer, evaluate(item, offer, CFG), None, origin, stamp
+
+
+@pytest.mark.parametrize(
+    "sort", ["Lowest price", "Price per piece", "Most saved", "Biggest discount"]
+)
+def test_estimate_changes_winning_store_without_changing_real_quotes(db, sort):
+    entries = [quote(db, 290, shipping=5), quote(db, 300, "Target", shipping=0, fees=0)]
+    quotes = list(f.offers(entries, NOW, CFG))
+    assert f.shortlist(quotes, CFG, f.Filters(sort=sort))[0][0].price == 295
+    filters = f.Filters(sort=sort, allowance=D("8.99"))
+    delivered, estimate = f.shortlist(quotes, CFG, filters)[0]
+    assert delivered.display_cost == 300 and delivered.allowance == 0
+    assert estimate.display_cost == D("303.99") and estimate.display_savings == 196
+    assert estimate.offer.total is None and estimate.price == 295
+    assert estimate.result == quotes[0].result and quotes[0].allowance == 0
+    assert f.checkout_total(estimate, 5) == 300
+    assert (
+        f.shortlist(quotes, CFG, f.Filters(allowance=D(5), sort=sort))[0][0].offer.market
+        == "Target"
+    )
+
+
+@pytest.mark.parametrize(
+    "criteria", [{"budget": D(349)}, {"percent": 30}, {"savings": 150}, {"delivered": True}]
+)
+def test_estimates_respect_filters(db, criteria):
+    quotes = list(f.offers([quote(db, 340)], NOW, CFG))
+    assert not f.shortlist(quotes, CFG, f.Filters(allowance=D(10), **criteria))
+
+
+def test_no_estimated_deal_at_retail_and_search_roundtrip(db):
+    quotes = list(f.offers([quote(db, 390)], NOW, CFG))
+    filters = f.Filters(allowance=D("9.99"), thresholds=True)
+    f.save_search(db, "With fees", filters)
+    assert f.saved_searches(db)["With fees"] == filters
+    assert f.shortlist(quotes, CFG, filters)
+    assert not f.shortlist(quotes, CFG, f.Filters(allowance=D(10), thresholds=True))
+    assert not f.shortlist(quotes, CFG, f.Filters(allowance=D("109.99")))
+
+
+def test_visit_and_csv_keep_estimate_separate(db):
+    prior = list(f.offers([quote(db, 300)], NOW, CFG))
+    db.commit()
+    baseline = f.start_visit(db, prior, NOW)
+    groups = f.shortlist(f.offers([quote(db, 295)], NOW, CFG), CFG, f.Filters(allowance=D(10)))
+    (row,) = csv.DictReader(StringIO(f.export_picks(groups, CFG, baseline).decode("utf-8-sig")))
+    assert row["Since last visit"] == "Down $5.00"
+    assert row["Known cost USD"] == "295" and row["Estimated total USD"] == "305"
+    assert row["Estimated savings USD"] == "194.99"
+    assert not row["Shipping USD"] and not row["Delivered USD"]
+
+
+def test_watch_progress_uses_cent_ceiling_and_existing_charges(db):
+    entry = quote(db, 345, shipping=5)
+    watches = {"10316": None}
+    check = t.watch_progress([entry], watches, {}, NOW, CFG.alerts)["10316"]
+    assert check.gap == D("0.01") and not check.matches
+    assert not t.notify(db, [entry], watches, NOW)
+    lower = quote(db, "344.99", shipping=5)
+    assert t.watch_progress([lower], watches, {}, NOW, CFG.alerts)["10316"].matches
+    assert t.notify(db, [lower], watches, NOW)
+
+
+def test_watch_prefers_achievable_target_and_keeps_delivered_distinct(db):
+    watched = {"10316": D(300)}
+    partial = quote(db, 270, fees=0)
+    complete = quote(db, 300, "Target", shipping=6, fees=0)
+
+    def check(rows, targets=None):
+        return t.watch_progress(rows, watched, targets or {}, NOW, CFG.alerts)["10316"]
+
+    assert check([partial]).blockers == ("Delivery cost missing",)
+    nearest = check([partial, complete])
+    assert nearest.gap == 6 and nearest.offer.market == "Target"
+    either = check([partial, complete], {"10316": D(275)})
+    assert either.matches and either.basis == "item" and either.offer.market == "Amazon"
+    assert check([partial], {"10316": D(100)}).basis == "delivered"
+    item_only = t.watch_progress([partial], {"10316": None}, {"10316": D(100)}, NOW, CFG.alerts)
+    assert item_only["10316"].price_conflict
+    assert not db.execute("SELECT * FROM notices").fetchall()
+    assert not db.execute("SELECT * FROM target_hits").fetchall()
+
+
+def test_watch_explains_smart_rules_and_excludes_ineligible_offers(db):
+    watched = {"10316": None}
+    rules = AlertRules(min_stars=4, min_score=99, delivered_only=True, reliable_only=True)
+    entries = [
+        quote(db, 250),
+        quote(db, 220, stamp=NOW - t.DAY - 1),
+        quote(db, 240, origin="Manual"),
+        quote(db, 200, positive=90),
+        quote(db, 140),
+        quote(db, 190, protected=False),
+    ]
+    check = t.watch_progress(entries, watched, {}, NOW, rules)["10316"]
+    assert check.offer.price == 250 and not check.matches
+    assert set(check.blockers) == {
+        "Fan rating missing",
+        "Seller minimums unconfirmed",
+        "Deal score below 99",
+        "Delivery cost missing",
+    }
+    assert not t.watch_progress(entries[1:], watched, {}, NOW, rules)
+    assert not t.watch_progress(entries, {}, {}, NOW, rules)
+
+
+def test_watch_editor_and_estimate_on_dashboard(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "HOME", tmp_path)
+    with closing(t.connect()) as db:
+        t.save_config(db, CFG)
+        t.record(db, "10316", quote(db, 300)[1], "Live", CFG.zip_code, int(time()))
+        t.save_watch(db, "10316", None, 295)
+    app = AppTest.from_file(str(t.ROOT / "app.py"), default_timeout=20).run()
+    app.number_input(key="find_allowance").set_value(8.99).run()
+    app.button(key="inspect_10316").click().run()
+    assert not app.exception
+    assert app.dataframe[0].value["With estimate"].iloc[0] == 308.99
+    assert any("$308.99" in w.value for w in app.text)
+    app.sidebar.radio[0].set_value("Watchlist").run()
+    assert any("Needs a $5.00 price drop" in w.value for w in app.text)
+    app.number_input(key="item_target10316").set_value(300)
+    app.button(key="save_watch10316").click().run()
+    assert not app.exception
+    assert any(w.value == "Matches now" for w in app.success)
+    with closing(t.connect()) as db:
+        assert not db.execute("SELECT * FROM notices").fetchall()
+        assert t.item_targets(db)["10316"] == 300
+
+
+def test_price_drop_sort_uses_actual_cost_and_preserves_rivals(db):
+    original = [quote(db, 400), quote(db, 250, "Target"), quote(db, 275, "Walmart")]
+    baseline = f.start_visit(db, list(f.offers(original, NOW, CFG)), NOW)
+    current = [
+        quote(db, 340),
+        quote(db, 200, "Target"),
+        quote(db, 275, "Walmart"),
+        quote(db, 180, "LEGO"),
+    ]
+    filters = f.Filters(sort="Lowest price", allowance=D(8))
+    groups = f.shortlist(f.offers(current, NOW, CFG), CFG, filters)
+    rank = f.ranking(CFG, filters.sort)
+    new, drops = f.changes_since(groups, baseline, rank)
+    assert new[0][0].offer.market == "LEGO"
+    assert drops[0][0].offer.market == "Target"
+    highest = f.rank_drops(drops, baseline, rank, order="Largest $ drop")
+    assert highest[0][0].offer.market == "Amazon" and len(highest[0]) == 4
+    assert baseline.drop(highest[0][0]) == 60
+    percent = f.rank_drops(drops, baseline, rank, order="Largest % drop")
+    assert percent[0][0].offer.market == "Target"
+    assert f.rank_drops(drops, baseline, rank, minimum=60) == highest
+    assert not f.rank_drops(drops, baseline, rank, minimum=D("60.01"))
+    (row,) = csv.DictReader(StringIO(f.export_picks(percent, CFG, baseline).decode("utf-8-sig")))
+    assert row["Previous known cost USD"] == "250" and row["Price drop USD"] == "50"
+    assert D(row["Price drop percent"]) == 20
+
+
+def test_changed_charge_coverage_cannot_be_a_drop(db):
+    original = [quote(db, 400, shipping=10, fees=0)]
+    visit = f.start_visit(db, list(f.offers(original, NOW, CFG)), NOW)
+    current = list(f.offers([quote(db, 250, fees=0)], NOW, CFG))
+    assert visit.previous(current[0]) is None
+    assert not f.rank_drops([current], visit, f.ranking(CFG, "Recommended"))
+
+
+def test_drop_controls_require_real_savings_and_recover_when_cleared(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "HOME", tmp_path)
+    now = int(time())
+    with closing(t.connect()) as db:
+        t.save_config(db, CFG)
+        before = [quote(db, 400), quote(db, 250, "Target")]
+        f.start_visit(db, list(f.offers(before, NOW, CFG)), now - 60)
+        with db:
+            for entry in (quote(db, 340), quote(db, 200, "Target")):
+                t.record(db, "10316", entry[1], "Live", CFG.zip_code, now)
+    app = AppTest.from_file(str(t.ROOT / "app.py"), default_timeout=20).run()
+    app.segmented_control(key="find_changes").set_value("Price drops").run()
+    app.selectbox(key="find_drop_sort").set_value("Largest $ drop").run()
+    app.number_input(key="find_drop_min").set_value(61.0).run()
+    assert not app.exception and any("Lower the minimum" in x.value for x in app.info)
+    app.number_input(key="find_drop_min").set_value(60.0).run()
+    app.button(key="inspect_10316").click().run()
+    assert not app.exception
+    assert any("Previously $400.00" in x.value for x in app.text)

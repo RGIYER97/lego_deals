@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal as D
 from html import escape
@@ -22,7 +23,18 @@ import ratings
 import schedule
 import sources
 import tracker as t
-from deals import BANDS, SCORE_WEIGHTS, AlertRules, Market, Offer, Set, Settings, Tier, complaints
+from deals import (
+    BANDS,
+    SCORE_WEIGHTS,
+    AlertRules,
+    Market,
+    Offer,
+    Set,
+    Settings,
+    Tier,
+    cents,
+    complaints,
+)
 from sample import preview
 
 st.set_page_config(page_title="LEGO Deal Finder", page_icon="🧱", layout="wide")
@@ -39,10 +51,11 @@ h1,h2,h3{letter-spacing:-.035em}
 [class*="st-key-setcard_"]{background:white;box-shadow:0 2px 5px #122e4010;border-color:#dde3e2}
 [class*="st-key-setcard_"] :is(button,a[role="button"]){padding-inline:0.45rem}
 .pick{line-height:1.35}
-.pick-art{display:flex;justify-content:center;position:relative;min-height:1.6rem;margin-bottom:12px}
-.pick-art img{width:100%;height:148px;object-fit:contain;padding:8px 10px}
-.pick-off{position:absolute;left:0;top:0;color:#fff;background:#006354;padding:4px 10px;font-size:.86rem;font-weight:700;border-radius:7px}
-.pick-change{position:absolute;right:0;top:0;background:#ffdc86;color:#483000;font-weight:700;font-size:.83rem;border-radius:7px;padding:4px 9px}
+.pick-art{display:grid;min-height:1.6rem;margin-bottom:12px}
+.pick-tags{grid-area:1/1;display:flex;align-items:flex-start;justify-content:space-between;gap:3px;flex-wrap:wrap;z-index:1}
+.pick-art img{grid-area:1/1;min-width:0;width:100%;height:148px;object-fit:contain;padding:8px 10px}
+.pick-off{color:#fff;background:#006354;padding:4px 10px;font-size:.86rem;font-weight:700;border-radius:7px}
+.pick-change{margin-left:auto;background:#ffdc86;color:#483000;font-weight:700;font-size:.83rem;border-radius:7px;padding:4px 9px}
 .pick-meta{color:#586e78;font-weight:600;font-size:.76rem;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .pick-name{font-size:1.13rem;line-height:1.22;font-weight:700;letter-spacing:-.02em;margin:5px 0 7px;height:2.48em;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
 .pick-line{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap}
@@ -260,9 +273,9 @@ def checkout_calculator(pick, cfg):
         extra = st.number_input(
             "Additional shipping and fees ($)",
             min_value=0.0,
-            value=None,
+            value=float(pick.allowance) if pick.allowance else None,
             step=0.01,
-            key=f"checkout_{pick.item.number}_{pick.offer.market}_{pick.price}_{pick.seen}",
+            key=f"checkout_{pick.item.number}_{pick.offer.market}_{pick.price}_{pick.seen}_{pick.allowance}",
         )
         try:
             total = finder.checkout_total(pick, extra)
@@ -467,17 +480,25 @@ def finder_card(group, cfg, photos, visit):
         label = f"At {basis.lower()} low" if m.at_low else f"{basis} low {money(low)}"
         style = "pick-good" if m.at_low else ""
         history_tag = f'<span class="{style}">{label} · {len(m.daily_lows)} dates tracked</span>'
+    estimate = (
+        f'<div class="pick-details pick-check">{money(m.price)} known + {money(m.allowance)} estimated</div>'
+        if m.allowance
+        else ""
+    )
+    if visit and visit.drop(m):
+        change += f" · {visit.drop(m, percent=True):.1f}%"
     badge = f'<span class="pick-change">{escape(change)}</span>' if change else ""
     st.html(f"""
         <div class="pick">
           <div class="pick-art">{photo}
-            <span class="pick-off">{m.percent:.1f}% off</span>{badge}
+            <div class="pick-tags"><span class="pick-off">{"Est. " if m.allowance else ""}{m.display_percent:.1f}% off</span>{badge}</div>
           </div>
           <div class="pick-meta">{escape(item.theme)} · #{item.number} · {item.pieces:,} pcs{condition}</div>
           <div class="pick-name" title="{name}">{name}</div>
           <div class="pick-line pick-details"><span class="pick-stars" title="Fan rating for the set">{fan_label(item)}</span><span class="pick-score" title="True deal score · {m.result.confidence} confidence">Deal {m.result.score}/100</span></div>
-          <div class="pick-line"><strong>{money(m.price)}</strong>
-            <span class="pick-save">Save {money(m.saved)}</span></div>
+          <div class="pick-line"><strong>{money(m.display_cost)}</strong>
+            <span class="pick-save">Save {money(m.display_savings)}</span></div>
+          {estimate}
           <div class="pick-line pick-details"><b>{escape(offer.market)}</b>
             <span>{reference} {money(item.msrp)}</span></div>
           <div class="pick-details" title="Best other store for this condition with the same known charges, across all current picks">{escape(comparison_note(m))}</div>
@@ -496,14 +517,16 @@ def inspect_pick(group, cfg, demo, history, visit):
     reference = "Verified launch MSRP" if item.verified else "Catalog retail · verify launch MSRP"
     st.caption(f"{item.theme} · {item.pieces:,} pieces · {reference} {money(item.msrp)}")
     rows = []
-    for m in sorted(group, key=lambda m: m.price):
+    estimated = any(m.allowance for m in group)
+    for m in sorted(group, key=lambda m: (m.display_cost, m.offer.total is None)):
         offer = m.offer
         rows.append(
             {
                 "Store": offer.market,
                 **({"Since visit": visit.change(m) or "—"} if visit else {}),
+                **({"With estimate": float(m.display_cost)} if estimated else {}),
                 "Known cost": float(m.price),
-                "Off": float(m.percent),
+                "Off": float(m.display_percent),
                 "Shipping": money(offer.shipping),
                 "Fees": money(offer.fees),
                 "Condition": t.advertised_condition(offer, m.origin),
@@ -521,12 +544,18 @@ def inspect_pick(group, cfg, demo, history, visit):
         width="stretch",
         column_config={
             "Known cost": st.column_config.NumberColumn(format="$%.2f"),
+            "With estimate": st.column_config.NumberColumn(format="$%.2f"),
             "Off": st.column_config.NumberColumn(format="%.1f%%"),
             "Offer": st.column_config.LinkColumn(display_text="Open"),
         },
     )
     st.caption(
-        "One offer per store, sorted by known cost. Price comparison filters apply to the card. Reported prices may include shipping. Confirm unknown costs at checkout."
+        (
+            "Sorted by estimated cost. Discounts include your allowance only where charges are missing. "
+            if estimated
+            else "One offer per store, sorted by known cost. "
+        )
+        + "Reported prices may include shipping. Confirm unknown costs at checkout."
     )
     labels = [m.offer.market for m in group]
     selected = (
@@ -539,7 +568,15 @@ def inspect_pick(group, cfg, demo, history, visit):
     left, right = st.columns(2)
     with left:
         st.markdown(f"**{selected} · {money(pick.price)}**")
+        if visit and visit.drop(pick):
+            st.text(
+                f"Previously {money(visit.previous(pick))} · down {money(visit.drop(pick))} ({visit.drop(pick, percent=True):.1f}%)"
+            )
         if offer.total is None:
+            if pick.allowance:
+                st.text(
+                    f"Estimated {money(pick.display_cost)} with {money(pick.allowance)} for missing charges."
+                )
             st.write(shipping_note(item, pick.price, cfg))
         else:
             st.write(f"Delivered price target {money(cfg.ceiling(item.msrp))}")
@@ -626,6 +663,7 @@ def apply_search(filters):
         find_sort=filters.sort,
         find_quick=quick,
         find_budget=float(filters.budget) if filters.budget is not None else None,
+        find_allowance=float(filters.allowance),
         find_gap=float(filters.min_gap) if filters.min_gap is not None else None,
         find_theme=list(filters.themes),
         find_store=list(filters.stores),
@@ -707,6 +745,23 @@ def visit_filters(db, quotes, groups, visit, rank):
         groups = new
     elif mode == "Price drops":
         groups = drops
+        if drops:
+            order_box, amount_box, info = st.columns([1.3, 1, 2.5], vertical_alignment="bottom")
+            order = order_box.selectbox(
+                "Order price drops by",
+                ["Current sort", "Largest $ drop", "Largest % drop"],
+                key="find_drop_sort",
+            )
+            minimum = amount_box.number_input(
+                "Minimum drop ($)", min_value=0.0, step=1.0, format="%.2f", key="find_drop_min"
+            )
+            info.caption(
+                "Compared with the same store, condition and known charges at your last visit. Estimates are excluded."
+            )
+            groups = finder.rank_drops(drops, visit, rank, minimum=cents(minimum), order=order)
+            if not groups:
+                st.info("Lower the minimum drop to see smaller price changes.")
+                return []
     if not groups:
         st.info(
             f"No matching {('price drops' if mode == 'Price drops' else 'new deals or stores')} since {t.when(visit.stamp)}. Choose All to see current deals."
@@ -730,11 +785,25 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         lowest[key] = min(m.price, lowest.get(key, m.price))
     if not demo and (number := st.session_state.pop("last_hidden", None)):
         st.toast(f"Set {number} hidden. Use Hidden to restore it.")
-    search, budget, order = st.columns([2.2, 1, 1.35])
+    search, budget, buffer, order = st.columns([1.85, 1, 1.15, 1.3])
     query = search.text_input("Find a set", placeholder="Name, number or theme", key="find_query")
     price = budget.number_input(
         "Max price ($)", min_value=0.01, value=None, placeholder="Any price", key="find_budget"
     )
+    allowance = buffer.number_input(
+        "Missing charges ($)",
+        min_value=0.0,
+        max_value=999999.99,
+        step=1.0,
+        format="%.2f",
+        key="find_allowance",
+        help="Try a combined shipping and fee estimate for each incomplete quote. Enter zero to use only known costs. Complete delivered quotes stay unchanged.",
+    )
+    allowance = cents(allowance)
+    if allowance:
+        st.caption(
+            f"Estimates add {money(allowance)} once to each incomplete offer. Budget, savings filters and price sorts use this estimate. Scores, store gaps, history and alerts use reported costs."
+        )
     sort = order.selectbox(
         "Sort by",
         finder.SORTS,
@@ -811,6 +880,7 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         themes=tuple(themes),
         stores=tuple(stores),
         budget=D(str(price)) if price is not None else None,
+        allowance=allowance,
         percent=max(off, t.MIN_ALERT_DISCOUNT if "30%+ off" in pills else 0),
         pieces=max(pieces, t.MIN_ALERT_PIECES if "201+ pieces" in pills else 0),
         savings=savings,
@@ -831,6 +901,12 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
     if not groups:
         if not quotes and hidden:
             st.info("All available picks are hidden. Open Hidden to restore a set.")
+        elif filters.allowance and finder.shortlist(
+            quotes, cfg, replace(filters, allowance=D(0)), watched
+        ):
+            st.info(
+                "No matches after allowing for missing charges. Lower the estimate or set it to zero to see reported prices."
+            )
         elif filters.tracked_low:
             st.info(
                 "No matches at a tracked low. This requires observations on two separate dates in the last 30 days."
@@ -862,8 +938,9 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         help="Download the visible picks in this order. Blank charges are unknown.",
         on_click="ignore",
     )
+    price_label = "Estimated totals before tax" if allowance else "Known costs before tax"
     summary.markdown(
-        f"**{len(groups):,} {'set' if len(groups) == 1 else 'sets'}**{since} · Known costs before tax. Check missing charges and launch MSRP."
+        f"**{len(groups):,} {'set' if len(groups) == 1 else 'sets'}**{since} · {price_label}. Check missing charges and launch MSRP."
     )
     comparisons = finder.comparison_groups(groups, quotes, cfg, filters, watched)
     for offset in range(0, len(groups), 3):
@@ -908,13 +985,18 @@ def dashboard(db, items, cfg, entries, watched, demo):
     now = int(time())
     quotes = list(finder.offers(entries, now, cfg))
     hidden = {} if demo else finder.hidden_sets(db, quotes, now)
-    visible = [m for m in quotes if m.item.number not in hidden]
+    allowance = cents(st.session_state.get("find_allowance", 0) or 0)
+    visible = [m.with_allowance(allowance) for m in quotes if m.item.number not in hidden]
+    visible = [m for m in visible if m.display_savings > 0]
     header, *c = st.columns([1.55, 1, 1, 1.15], vertical_alignment="center")
     header.title("Deal finder")
-    c[0].metric("Discounted picks", len({m.item.number for m in visible}))
+    c[0].metric(
+        "Est. discounted picks" if allowance else "Discounted picks",
+        len({m.item.number for m in visible}),
+    )
     c[1].metric("Qualifying listings", sum(m.result.qualifies for m in quotes))
     c[2].metric(
-        "30%+ off · 201+ pieces",
+        "Est. 30%+ off · 201+ pieces" if allowance else "30%+ off · 201+ pieces",
         len({m.item.number for m in visible if finder.meets_size_and_discount(m)}),
     )
     if not entries and not demo:
@@ -1580,6 +1662,102 @@ def browse(db, items, watched, demo):
     watch_editor(db, n, watched.get(n), t.item_targets(db).get(n))
 
 
+def watch_status(check):
+    if not check:
+        return "No recent offer"
+    if check.matches:
+        return "Matches now"
+    if check.blockers or check.price_conflict:
+        return "Check rules"
+    return "Price drop needed"
+
+
+def show_watchlist(db, items, cfg, watched):
+    if not watched:
+        st.info("Save a set with the bookmark on a deal card or add a price target in Browse sets.")
+        return
+    item_goals = t.item_targets(db)
+    now = int(time())
+    checks = t.watch_progress(t.listings(db, cfg, now), watched, item_goals, now, cfg.alerts)
+    labels = {n: watch_status(checks.get(n)) for n in watched}
+    modes = ["All", "Matches now", "Price drop needed", "Check rules", "No recent offer"]
+    counts = {mode: list(labels.values()).count(mode) for mode in modes}
+    counts["All"] = len(watched)
+    mode = (
+        st.segmented_control(
+            "Watchlist status",
+            modes,
+            default="All",
+            format_func=lambda choice: f"{choice} ({counts[choice]})",
+            label_visibility="collapsed",
+        )
+        or "All"
+    )
+    st.caption(
+        "Current matches come first, then the smallest price drops needed under your alert rules. Missing charges stay unknown. Viewing this page never sends or resets an alert."
+    )
+    numbers = [n for n in watched if mode == "All" or labels[n] == mode]
+    if not numbers:
+        st.info("No watched sets in this group. Choose All to see the full watchlist.")
+        return
+    numbers.sort(
+        key=lambda n: (modes.index(labels[n]), checks[n].priority if n in checks else (), n)
+    )
+    for n in numbers:
+        item = items[n]
+        check = checks.get(n)
+        with st.container(border=True):
+            details, price, actions = st.columns([2.2, 1.6, 1], vertical_alignment="center")
+            with details:
+                st.markdown(f"**{label(items, n)}**")
+                st.caption(f"{item.theme} · {item.pieces:,} pieces · {fan_label(item)}")
+                if check:
+                    o = check.offer
+                    st.text(
+                        f"{o.market} · {t.advertised_condition(o, check.origin)} · {t.when(check.seen)}"
+                    )
+                    st.caption(f"Deal {check.result.score}/100 · Seller {check.result.reliability}")
+            with price:
+                if check:
+                    basis = "delivered" if o.total is not None else "known cost"
+                    st.markdown(f"**{money(o.known_cost)}** {basis}")
+                    if check.matches:
+                        st.success("Matches now")
+                    elif check.blockers or check.price_conflict:
+                        st.caption(
+                            " · ".join(filter(None, (*check.blockers, check.price_conflict)))
+                        )
+                    else:
+                        st.text(f"Needs a {money(check.gap)} price drop")
+                    if check.limit:
+                        st.caption(
+                            f"{check.basis.title()} target {money(check.limit)}"
+                            + (f" · Item {money(o.price)}" if check.basis == "item" else "")
+                        )
+                    if o.total is None:
+                        st.caption("Confirm missing charges at checkout.")
+                else:
+                    st.caption("No recent live offer passed the basic listing and seller checks.")
+            with actions:
+                if check and check.offer.url:
+                    st.link_button(
+                        "Open offer", check.offer.url, key="watch_offer_" + n, width="stretch"
+                    )
+                st.button(
+                    "Compare stores",
+                    key="compare" + n,
+                    on_click=open_comparison,
+                    args=(n,),
+                    width="stretch",
+                )
+            with st.expander("Edit targets and search stores"):
+                watch_editor(db, n, watched[n], item_goals.get(n))
+                search_links(item)
+                if st.button("Remove from watchlist", key=n):
+                    t.remove_watch(db, n)
+                    st.rerun()
+
+
 def watch_editor(db, n, goal, item_goal):
     left, right = st.columns(2)
     target = left.number_input(
@@ -1597,7 +1775,7 @@ def watch_editor(db, n, goal, item_goal):
     rules = t.settings(db).alerts
     st.caption(
         f"Alerts require {rules.min_pieces}+ pieces and at least {rules.min_off:g}% off. "
-        "Optional targets narrow these alerts. Item prices can exclude shipping."
+        "Either target can match, subject to your smart alert rules. Item targets exclude shipping and fees."
     )
     if st.button("Save to watchlist", type="primary", key="save_watch" + n):
         t.save_watch(db, n, target, item_target)
@@ -2057,18 +2235,7 @@ def main():
                 if row["url"]:
                     st.link_button("View offer", row["url"], key=str(row["id"]))
         elif page == "Watchlist":
-            if not watched:
-                st.info("Open Browse sets to watch a set at your preferred delivered price.")
-            item_goals = t.item_targets(db)
-            for n, goal in watched.items():
-                st.subheader(label(items, n))
-                st.caption(fan_label(items[n]))
-                search_links(items[n])
-                st.button("Compare stores", key="compare" + n, on_click=open_comparison, args=(n,))
-                watch_editor(db, n, goal, item_goals.get(n))
-                if st.button("Remove from watchlist", key=n):
-                    t.remove_watch(db, n)
-                    st.rerun()
+            show_watchlist(db, items, cfg, watched)
         else:
             dashboard(db, items, cfg, t.listings(db, cfg), watched, demo)
 

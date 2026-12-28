@@ -23,6 +23,14 @@ Double-click **Open LEGO Deal Finder.command**. If the dashboard is already runn
 - **Compare** or **Details** shows one matching offer per store. Choose a store for its seller checks, charges and prior 30-day low when available. The low uses local observations for the same set and condition across stores, comparing item prices and delivered totals separately. Choose **Verify this listing** to enter confirmed details.
 - The bookmark saves the set to **Watchlist**, where you can adjust alert targets. **Filters → Show set photos** controls catalog photos loaded by set number from Brickset. Check the seller’s own listing for condition.
 
+### Try a shipping and fee estimate
+
+Enter **Missing charges ($)** on Top picks to see which offers stay below retail after checkout. For example, an $8 estimate changes a $30 listing with $4 known shipping and unknown fees to $42. The same estimate leaves a confirmed $34 delivered price unchanged. Enter zero to return to known costs only.
+
+- The estimate applies once per incomplete offer. Cards, budget and savings filters, price sorts and the comparison table use the adjusted cost. **Lowest price** can switch stores when the estimate changes. **Delivered only** always requires actual shipping and fee quotes.
+- Saved searches remember this amount. CSV exports keep the estimate separate from reported costs. The checkout calculator starts with the estimate and lets you replace it for an individual quote.
+- Price history, visit changes, seller checks, alerts, deal scores and store gaps continue to use reported amounts. The estimate never changes a stored quote.
+
 ### Price history, hidden sets and exports
 
 - Select **Filters → At tracked low** to find prices that match or beat the lowest price observed on this Mac over the last 30 days. The badge requires at least two separate calendar dates of observations. It shows how many dates were tracked. Item prices and delivered totals have separate histories for each condition. Item lows exclude separately quoted charges and can change at checkout.
@@ -41,6 +49,8 @@ Double-click **Open LEGO Deal Finder.command**. If the dashboard is already runn
 ### Changes since your last visit
 
 Open **Deals → Top picks** and select **New since last visit** for sets that joined the discounted picks or gained a store since the previous visit. **Price drops** shows sets with a lower price at the same store for the same condition and known charges. Repeated feed checks and duplicate reports at the same price do not count. A set can appear in both filters. The changed store appears on the card, and **Compare** shows the other stores too.
+
+In **Price drops**, set **Minimum drop ($)** and choose **Largest $ drop** or **Largest % drop**. When multiple stores cut prices on one set, the leading offer reflects that choice. **Current sort** uses your existing Top picks order. Open the card to see the previous known cost, or export the results to get the previous cost and dollar and percentage drops.
 
 This is a single-user local dashboard. Opening Top picks in a fresh browser session, including a page reload, starts a visit. The first visit saves a starting point. Each subsequent visit compares with the previous one. The comparison stays fixed while you search, sort, navigate or use **Refresh listings**. The scheduled scanner and demo do not advance it. **Mark all seen** resets the comparison to all current picks, including those hidden by filters.
 
@@ -121,6 +131,14 @@ Sort by **True deal score**, filter on **Minimum true deal score**, or open a ca
 - eBay uses the lowest quoted non-pickup shipping option and any additional fees reported. An absent additional-fees list is treated as no separately reported fee on domestic eBay purchases. Verify actual fees and delivery at checkout. Other live sources without a ZIP quote require manual checking.
 - Ten or more comparable sales are needed to rank against the item-only median. Comparing delivered costs against that median is conservative. An exceptional deal saves 35% against MSRP and 15% against the median. Great saves 10% against the median. Good beats the median. Limited history qualifies on MSRP alone. BrickLink benchmarks expire after six hours.
 - Manual checks, comparison prices and feed reports expire in 24 hours. Direct marketplace quotes expire in five hours. The chart retains up to 180 days of observed matching prices, pruned during refresh. Conditions have separate histories.
+
+### Watchlist progress
+
+**Watchlist** compares your targets with recent live quotes. Filter by **Matches now**, **Price drop needed**, **Check rules** or **No recent offer**. Each card shows the closest applicable offer and lets you compare other stores or edit targets.
+
+- A set can match either its item target or its delivered target. Both paths must also meet the smart alert rules. An incomplete quote cannot satisfy a delivered target.
+- The required drop is the smallest item price reduction that meets both the selected target and your discount rules, assuming known charges stay the same. The price ceiling rounds down to a cent. Conflicting rules, missing evidence and unconfirmed shipping are shown separately.
+- Viewing a match never issues or resets a notification. Manual quotes, stale listings and offers excluded by the basic safety checks stay out of this view.
 
 ### Smart alerts
 

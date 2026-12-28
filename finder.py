@@ -9,7 +9,7 @@ from io import StringIO
 
 from pydantic import TypeAdapter
 
-from deals import D, Settings, cents, clean
+from deals import D, Money, Settings, cents, clean
 from tracker import (
     DAY,
     MIN_ALERT_DISCOUNT,
@@ -42,6 +42,7 @@ class Filters:
     pieces: int = 0
     percent: int = 0
     savings: int = 0
+    allowance: Money = field(default_factory=D)
     min_gap: D | None = None
     delivered: bool = False
     thresholds: bool = False
@@ -88,6 +89,24 @@ class Pick(Discount):
     other_store: str = ""
     other_price: D | None = None
     daily_lows: tuple[tuple[str, D], ...] = ()
+    allowance: D = field(default_factory=D)
+
+    def with_allowance(self, amount):
+        """Return a separate view when a search simulates unknown charges."""
+        extra = amount if self.offer.total is None else D(0)
+        return self if extra == self.allowance else replace(self, allowance=extra)
+
+    @property
+    def display_cost(self):
+        return self.price + self.allowance
+
+    @property
+    def display_savings(self):
+        return self.saved - self.allowance
+
+    @property
+    def display_percent(self):
+        return 100 * self.display_savings / self.item.msrp if self.allowance else self.percent
 
     @property
     def at_low(self):
@@ -211,6 +230,18 @@ class Visit:
     stamp: int
     prices: dict[str, dict[str, dict[str, str]]]
 
+    def previous(self, match):
+        store = self.prices.get(match.item.number, {}).get(match.offer.market, {})
+        prior = store.get(price_basis(match))
+        return D(prior) if prior is not None else None
+
+    def drop(self, match, *, percent=False):
+        prior = self.previous(match)
+        if prior is None or prior <= match.price:
+            return D(0)
+        amount = prior - match.price
+        return 100 * amount / prior if percent else amount
+
     def change(self, match):
         stores = self.prices.get(match.item.number)
         if stores is None:
@@ -218,9 +249,8 @@ class Visit:
         store = stores.get(match.offer.market)
         if store is None:
             return "New store"
-        prior = store.get(price_basis(match))
-        if prior is not None and match.price < D(prior):
-            return f"Down ${D(prior) - match.price:,.2f}"
+        if amount := self.drop(match):
+            return f"Down ${amount:,.2f}"
         return ""
 
 
@@ -248,7 +278,7 @@ def start_visit(db, quotes, stamp, *, mark_seen=False):
 
 
 def meets_size_and_discount(m):
-    return m.item.pieces >= MIN_ALERT_PIECES and m.percent >= MIN_ALERT_DISCOUNT
+    return m.item.pieces >= MIN_ALERT_PIECES and m.display_percent >= MIN_ALERT_DISCOUNT
 
 
 def shortlist(quotes, cfg, filters=Filters(), watched=()):
@@ -257,17 +287,20 @@ def shortlist(quotes, cfg, filters=Filters(), watched=()):
     groups = defaultdict(list)
     for m in quotes:
         item, offer = m.item, m.offer
+        m = m.with_allowance(filters.allowance)
+        if m.display_savings <= 0:
+            continue
         if (
             (filters.stores and offer.market not in filters.stores)
             or (filters.themes and item.theme not in filters.themes)
             or (filters.watchlist and item.number not in watched)
-            or (filters.budget is not None and m.price > filters.budget)
+            or (filters.budget is not None and m.display_cost > filters.budget)
             or item.pieces < filters.pieces
-            or m.percent < filters.percent
-            or m.saved < filters.savings
+            or m.display_percent < filters.percent
+            or m.display_savings < filters.savings
             or (filters.min_gap is not None and (m.gap is None or m.gap < filters.min_gap))
             or (filters.delivered and offer.total is None)
-            or (filters.thresholds and m.price > cfg.ceiling(item.msrp))
+            or (filters.thresholds and m.display_cost > cfg.ceiling(item.msrp))
             or (filters.verified and not item.verified)
             or (filters.trusted and not m.result.reliable)
             or (item.stars or 0) < filters.min_stars
@@ -312,28 +345,28 @@ def ranking(cfg, sort):
         return (
             not m.result.qualifies,
             not meets_size_and_discount(m),
-            m.price > cfg.ceiling(m.item.msrp),
+            m.display_cost > cfg.ceiling(m.item.msrp),
             -m.result.score,
-            -m.percent,
-            -m.saved,
+            -m.display_percent,
+            -m.display_savings,
         )
 
     order = {
         "Recommended": priority,
         "True deal score": lambda m: -m.result.score,
         "Fan rating": lambda m: -(m.item.stars or 0),
-        "Biggest discount": lambda m: -m.percent,
-        "Most saved": lambda m: -m.saved,
+        "Biggest discount": lambda m: -m.display_percent,
+        "Most saved": lambda m: -m.display_savings,
         "Biggest store gap": lambda m: -m.gap if m.gap is not None else D("Infinity"),
-        "Lowest price": lambda m: m.price,
+        "Lowest price": lambda m: m.display_cost,
         "Newest check": lambda m: -m.seen,
-        "Price per piece": lambda m: m.price / m.item.pieces,
+        "Price per piece": lambda m: m.display_cost / m.item.pieces,
     }[sort]
 
     def rank(m):
         return (
             order(m),
-            m.price,
+            m.display_cost,
             m.offer.total is None,
             not m.result.qualifies,
             m.origin != "LEGO US Sale",
@@ -348,21 +381,31 @@ def ranking(cfg, sort):
 
 def changes_since(groups, visit, rank):
     """Lead with the changed store while keeping other stores available for comparison."""
-    new, drops = [], []
+    new = []
     for group in groups:
-        first_new = first_drop = None
-        for m in group:
-            change = visit.change(m)
-            if change.startswith("New") and first_new is None:
-                first_new = m
-            elif change.startswith("Down") and first_drop is None:
-                first_drop = m
-        for lead, results in ((first_new, new), (first_drop, drops)):
-            if lead is not None:
-                results.append([lead, *(m for m in group if m is not lead)])
-    for results in (new, drops):
-        results.sort(key=lambda group: rank(group[0]))
-    return new, drops
+        lead = next((m for m in group if visit.change(m).startswith("New")), None)
+        if lead is not None:
+            new.append([lead, *(m for m in group if m is not lead)])
+    new.sort(key=lambda group: rank(group[0]))
+    return new, rank_drops(groups, visit, rank)
+
+
+def rank_drops(groups, visit, rank, *, minimum=0, order="Current sort"):
+    """Select a leading price cut per set without dropping competing stores from Compare."""
+
+    def key(m):
+        if order == "Current sort":
+            return rank(m)
+        return (-visit.drop(m, percent=order == "Largest % drop"), rank(m))
+
+    selected = []
+    threshold = max(D(".01"), minimum)
+    for group in groups:
+        candidates = [m for m in group if visit.drop(m) >= threshold]
+        if candidates:
+            lead = min(candidates, key=key)
+            selected.append([lead, *(m for m in group if m is not lead)])
+    return sorted(selected, key=lambda group: key(group[0]))
 
 
 def export_picks(groups, cfg, visit):
@@ -385,6 +428,10 @@ def export_picks(groups, cfg, visit):
             "Store",
             "Condition",
             "Known cost USD",
+            "Estimated extra USD",
+            "Estimated total USD",
+            "Estimated savings USD",
+            "Estimated off percent",
             "Item USD",
             "Shipping USD",
             "Fees USD",
@@ -400,6 +447,9 @@ def export_picks(groups, cfg, visit):
             "History basis",
             "Days tracked",
             "Since last visit",
+            "Previous known cost USD",
+            "Price drop USD",
+            "Price drop percent",
             "Seller",
             "Positive percent",
             "Fan stars out of 5",
@@ -416,6 +466,7 @@ def export_picks(groups, cfg, visit):
     for group in groups:
         m = group[0]
         item, o = m.item, m.offer
+        drop = visit.drop(m) if visit else None
         row = [
             item.number,
             item.name,
@@ -424,6 +475,10 @@ def export_picks(groups, cfg, visit):
             o.market,
             o.condition,
             m.price,
+            m.allowance or None,
+            m.display_cost if m.allowance else None,
+            m.display_savings if m.allowance else None,
+            round(m.display_percent, 2) if m.allowance else None,
             o.price,
             o.shipping,
             o.fees,
@@ -439,6 +494,9 @@ def export_picks(groups, cfg, visit):
             "Item" if o.total is None else "Delivered",
             len(m.daily_lows),
             visit.change(m) if visit else "",
+            visit.previous(m) if visit else None,
+            drop or None,
+            round(visit.drop(m, percent=True), 2) if drop else None,
             o.seller,
             o.positive,
             item.stars,
