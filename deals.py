@@ -96,6 +96,7 @@ class AlertRules(Model):
     min_confidence: int = Field(default=0, ge=0, le=100)
     group_id: int | None = Field(default=None, ge=1)
     skip_owned: bool = True
+    recommended_only: bool = False
     min_stars: D = Field(default=0, ge=0, le=5)
     repeat_drop: D = Field(default=5, gt=0, le=100)
     watched_only: bool = False

@@ -608,14 +608,31 @@ def watch_progress(entries, watched, item_limits, stamp, rules):
     return best
 
 
-def alert_scope(db, entries, rules):
+def personal_blockers(db, rules):
     owned = collection.owned(db) if rules.skip_owned else {}
     selected = collection.members(db, rules.group_id) if rules.group_id else None
-    return [
-        entry
-        for entry in entries
-        if entry[0].number not in owned and (selected is None or entry[0].number in selected)
-    ]
+    suggested = (
+        {s.number for s in collection.suggestions(db, catalog(db))}
+        if rules.recommended_only
+        else None
+    )
+
+    def blockers(number):
+        reasons = []
+        if number in owned:
+            reasons.append("Owned · alerts skipped")
+        if selected is not None and number not in selected:
+            reasons.append("Outside your alert watchlist")
+        if suggested is not None and number not in suggested:
+            reasons.append("Outside your recommendations")
+        return tuple(reasons)
+
+    return blockers
+
+
+def alert_scope(db, entries, rules):
+    blockers = personal_blockers(db, rules)
+    return [entry for entry in entries if not blockers(entry[0].number)]
 
 
 def alert_preview(db, cfg, stamp):

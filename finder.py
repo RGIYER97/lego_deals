@@ -2,7 +2,7 @@
 
 import csv
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from io import StringIO
@@ -579,3 +579,26 @@ def previous_lows(db, group):
             (price for seen, price in rows if seen >= m.seen - 30 * DAY), default=None
         )
     return lows
+
+
+def personal_order(groups, suggestions, order):
+    """Keep each store comparison together, interleaving interests for the mixed view."""
+    if order == "Most similar":
+        return sorted(
+            groups, key=lambda g: (-suggestions[g[0].item.number].score, g[0].item.number)
+        )
+    if order != "Best mix":
+        return groups
+
+    def preference(group):
+        m = group[0]
+        fit = min(100, suggestions[m.item.number].score)
+        return -(0.45 * fit + 0.35 * m.result.score + 0.20 * m.result.confidence_score)
+
+    counts = Counter()
+    rounds = defaultdict(list)
+    for group in sorted(groups, key=preference):
+        interest = suggestions[group[0].item.number].interest
+        rounds[counts[interest]].append(group)
+        counts[interest] += 1
+    return [group for batch in rounds.values() for group in batch]

@@ -89,7 +89,25 @@ def show_collection(db, items):
         st.caption(
             "These names match multiple sets. A shared subject can guide suggestions. Only confirmed sets count toward ownership, filters and alerts."
         )
+        show = st.checkbox(
+            "Compare set photos", help="Loads catalog images from Brickset by set number."
+        )
         for description, numbers in candidates.items():
+            if show:
+                st.text(description)
+                for start in range(0, len(numbers), 3):
+                    for col, n in zip(st.columns(3), numbers[start : start + 3]):
+                        item = items[n]
+                        with col.container(border=True):
+                            st.image(
+                                f"https://images.brickset.com/sets/images/{item.variant}.jpg",
+                                width="stretch",
+                            )
+                            st.text(label(items, n))
+                            st.caption(f"{item.year} · {item.pieces:,} pieces")
+                            if st.button("I own this set", key=f"confirm_photo_{description}_{n}"):
+                                collection.save_owned(db, n)
+                                st.rerun()
             a, b, c = st.columns([4, 1, 1], vertical_alignment="bottom")
             selected = a.selectbox(
                 description,

@@ -204,3 +204,104 @@ def test_price_and_seller_evidence_are_independent(db):
     assert risky.confidence_score <= 25 and unknown.confidence_score <= 49 < r.confidence_score
     assert r.score == 80
     assert evaluate(item, offer.model_copy(update={"shipping": t.D(50)}), CFG).score < r.score
+
+
+def test_bookmark_exact_list_preserves_other_lists_and_goals(db):
+    one = c.save_group(db, "For me")
+    two = c.save_group(db, "Presents")
+    t.save_watch(db, "10316", 330, 310)
+    for gid in [one, two, one, None]:
+        c.add_watch(db, "10316", gid)
+    assert t.watchlist(db) == {"10316": 330}
+    assert t.item_targets(db) == {"10316": 310}
+    assert c.members(db, one) == c.members(db, two) == {"10316"}
+    with pytest.raises(ValueError):
+        c.add_watch(db, "10318", 999)
+    assert "10318" not in t.watchlist(db)
+
+
+def test_mix_interleaves_and_preserves_original_order_and_store_groups(db):
+    (base,) = f.offers([entry(db)], NOW, CFG)
+
+    def card(n):
+        return [replace(base, item=t.catalog(db)[n])]
+
+    first = card("10316")
+    second = card("10318")
+    third = card("75313")
+    first.append(base)
+    groups = [second, third, first]
+    hints = {
+        n: c.Suggestion(n, score, "reason", interest)
+        for n, score, interest in [
+            ("10316", 90, "Icons"),
+            ("10318", 80, "Icons"),
+            ("75313", 30, "Star Wars"),
+        ]
+    }
+    assert f.personal_order(groups, hints, "Best mix") == [first, third, second]
+    assert f.personal_order(groups, hints, "Most similar") == [first, second, third]
+    assert f.personal_order(groups, hints, "Lowest price") == [second, third, first]
+    assert len(first) == 2
+
+
+def test_focus_on_pending_subject_keeps_all_possible_and_owned_sets_out(db):
+    items = t.catalog(db)
+    for n in ["10316", "10318", "10294"]:
+        items[n] = items[n].model_copy(update={"name": "Ferrari " + n})
+    c.save_owned(db, "10294")
+    c.save_candidates(db, "My car", ["10316", "10318"])
+    for focus in [["My car"], ["10294"], []]:
+        assert [s.number for s in c.suggestions(db, items, seeds=focus)] == ["42143"]
+    assert c.suggestions(db, items, exclude={"42143"}) == []
+
+
+def test_personal_alert_preview_matches_notifications_and_scope(db):
+    gid = c.save_group(db, "Next builds")
+    cfg = Settings(zip_code="10001", alerts=AlertRules(recommended_only=True, group_id=gid))
+    t.save_config(db, cfg)
+    entries = [entry(db)]
+    with db:
+        t.record(db, "10316", entries[0][1], "Live", CFG.zip_code, NOW)
+    assert not t.alert_preview(db, cfg, NOW)
+    c.save_owned(db, "10318")
+    assert not t.alert_preview(db, cfg, NOW)
+    c.add_watch(db, "10316", gid)
+    assert len(t.alert_preview(db, cfg, NOW)) == 1
+    c.dismiss(db, "10316")
+    assert not t.alert_preview(db, cfg, NOW)
+    assert not t.notify(db, entries, t.watchlist(db), NOW)
+    c.dismiss(db, "10316", False)
+    assert len(t.notify(db, entries, t.watchlist(db), NOW)) == 1
+    c.save_owned(db, "10316")
+    assert not t.alert_preview(db, cfg, NOW)
+    assert "Outside your recommendations" in t.personal_blockers(db, cfg.alerts)("10316")
+
+
+def test_recommendation_grid_shares_baseline_and_watches(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "HOME", tmp_path)
+    now = int(t.time())
+    with closing(t.connect()) as db:
+        t.save_config(db, CFG)
+        gid = c.save_group(db, "Big sets")
+        c.save_owned(db, "10318")
+        initial = list(f.offers([entry(db)], NOW, CFG))
+        f.start_visit(db, initial, now - 300)
+        with db:
+            offer = entry(db)[1].model_copy(
+                update={"price": t.D(250), "url": "https://www.ebay.com/itm/123"}
+            )
+            t.record(db, "10316", offer, "Live", CFG.zip_code, now)
+    app = AppTest.from_file(str(t.ROOT / "app.py"), default_timeout=20).run()
+    app.sidebar.radio[0].set_value("For you").run()
+    assert not app.exception and not app.button(key="rec_mark_seen").disabled
+    app.segmented_control(key="rec_changes").set_value("Price drops").run()
+    app.selectbox(key="rec_sort").set_value("Lowest price")
+    app.selectbox(key="rec_destination").set_value(gid).run()
+    app.button(key="rec_watch10316").click().run()
+    assert not app.exception and app.button(key="rec_watch10316").disabled
+    with closing(t.connect()) as db:
+        assert c.members(db, gid) == {"10316"}
+    app.button(key="rec_mark_seen").click().run()
+    app.sidebar.radio[0].set_value("Deals").run()
+    assert not app.exception and app.button(key="mark_seen").disabled

@@ -842,7 +842,14 @@ def search_library(slot, db, filters, quotes, cfg, watched, visit):
                 st.rerun()
 
 
-def visit_filters(db, quotes, groups, visit, rank):
+def current_visit(db, quotes):
+    # Keep one baseline for both grids, even when the user changes filters or pages.
+    if "pick_visit" not in st.session_state:
+        st.session_state.pick_visit = finder.start_visit(db, quotes, int(time()))
+    return st.session_state.pick_visit
+
+
+def visit_filters(db, quotes, groups, visit, rank, prefix="find_"):
     new, drops = finder.changes_since(groups, visit, rank)
     counts = {"All": len(groups), "New since last visit": len(new), "Price drops": len(drops)}
     tabs, action = st.columns([4, 1], vertical_alignment="center")
@@ -852,16 +859,17 @@ def visit_filters(db, quotes, groups, visit, rank):
         format_func=lambda option: f"{option} ({counts[option]:,})",
         default="All",
         label_visibility="collapsed",
-        key="find_changes",
+        key=prefix + "changes",
     )
     if action.button(
         "Mark all seen",
         disabled=not new and not drops,
-        help="Clear the badges for all current picks, including sets hidden by filters.",
-        key="mark_seen",
+        help="Clear badges across Deals and For you, including sets hidden by filters.",
+        key="mark_seen" if prefix == "find_" else prefix + "mark_seen",
     ):
         st.session_state.pick_visit = finder.start_visit(db, quotes, int(time()), mark_seen=True)
-        st.session_state.pop("find_changes", None)
+        for key in ("find_changes", "rec_changes"):
+            st.session_state.pop(key, None)
         st.rerun()
     if mode == "New since last visit":
         groups = new
@@ -872,10 +880,10 @@ def visit_filters(db, quotes, groups, visit, rank):
             order = order_box.selectbox(
                 "Order price drops by",
                 ["Current sort", "Largest $ drop", "Largest % drop"],
-                key="find_drop_sort",
+                key=prefix + "drop_sort",
             )
             minimum = amount_box.number_input(
-                "Minimum drop ($)", min_value=0.0, step=1.0, format="%.2f", key="find_drop_min"
+                "Minimum drop ($)", min_value=0.0, step=1.0, format="%.2f", key=prefix + "drop_min"
             )
             info.caption(
                 "Compared with the same store, condition and known charges at your last visit. Estimates are excluded."
@@ -896,9 +904,7 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
     if not demo and (saved_number := st.session_state.pop("watch_saved", None)):
         st.toast(f"Watchlist saved for set {saved_number}.")
     if not demo and quotes:
-        if "pick_visit" not in st.session_state:
-            st.session_state.pick_visit = finder.start_visit(db, quotes, int(time()))
-        visit = st.session_state.pick_visit
+        visit = current_visit(db, quotes)
     all_quotes = quotes
     quotes = [m for m in quotes if m.item.number not in hidden]
     lowest = {}
@@ -1906,16 +1912,10 @@ def show_watchlist(db, items, cfg, watched):
     item_goals = t.item_targets(db)
     now = int(time())
     checks = t.watch_progress(t.listings(db, cfg, now), watched, item_goals, now, cfg.alerts)
-    owned = collection.owned(db)
-    scope = collection.members(db, cfg.alerts.group_id) if cfg.alerts.group_id else None
+    blockers = t.personal_blockers(db, cfg.alerts)
     for n, check in checks.items():
-        extra = []
-        if n in owned and cfg.alerts.skip_owned:
-            extra.append("Owned · alerts skipped")
-        if scope is not None and n not in scope:
-            extra.append("Outside your alert watchlist")
-        if extra:
-            checks[n] = replace(check, blockers=check.blockers + tuple(extra))
+        if extra := blockers(n):
+            checks[n] = replace(check, blockers=check.blockers + extra)
     labels = {n: watch_status(checks.get(n)) for n in watched}
     modes = ["All", "Matches now", "Price drop needed", "Check rules", "No recent offer"]
     counts = {mode: list(labels.values()).count(mode) for mode in modes}
@@ -2216,6 +2216,11 @@ def alert_controls(db, cfg):
         )
         confidence = a.number_input("Minimum purchase confidence", 0, 100, rules.min_confidence)
         skip_owned = b.checkbox("Skip owned sets", rules.skip_owned)
+        recommended = c.checkbox(
+            "Recommended sets only",
+            rules.recommended_only,
+            help="Limit alerts to your full recommendation pool, including subjects from pending sets. Favorites affect order. Dismissed and owned sets are excluded. Your other alert rules still apply.",
+        )
         gid = personal.group_selector(
             db, "Limit alerts to a watchlist", "alert_group", rules.group_id
         )
@@ -2240,6 +2245,7 @@ def alert_controls(db, cfg):
                 min_score=score,
                 min_confidence=confidence,
                 skip_owned=skip_owned,
+                recommended_only=recommended,
                 group_id=gid,
                 min_stars=stars,
                 repeat_drop=repeat,
@@ -2252,6 +2258,10 @@ def alert_controls(db, cfg):
             )
             t.save_config(db, cfg.model_copy(update={"alerts": updated}))
             st.rerun()
+    if rules.recommended_only:
+        st.caption(
+            "Alerts are limited to your recommendations. Add sets in My collection to change what matches."
+        )
     matches = t.alert_preview(db, cfg, int(time()))
     with st.expander(f"Current matches · {len(matches):,} offers"):
         st.caption(
@@ -2421,6 +2431,127 @@ def configure(db, cfg, items):
             st.caption(f"{site} · {info}")
 
 
+def personal_deals(db, quotes, cfg, watched, suggestions, use_startup, budget, now):
+    filters = finder.default_filters(db) if use_startup else finder.Filters()
+    a, b, c = st.columns([2, 1.5, 2])
+    order = a.selectbox(
+        "Rank recommendations",
+        [
+            "Best mix",
+            "Most similar",
+            "Deal quality",
+            "Purchase confidence",
+            "Lowest price",
+            "Biggest discount",
+            "Fan rating",
+            "Most saved",
+        ],
+        key="rec_sort",
+        help="Best mix gives each interest a turn. Within each interest, similarity counts for 45%, deal quality 35% and purchase confidence 20%.",
+    )
+    extra = b.number_input(
+        "Missing charges ($)",
+        min_value=0.0,
+        value=float(filters.allowance),
+        step=1.0,
+        help="Estimate the total shipping and fees still uncertain. Any included US shipping estimate is credited. Fully quoted offers stay unchanged.",
+        key="rec_allow_" + str(use_startup),
+    )
+    lists = collection.groups(db)
+    destination = c.selectbox(
+        "Save watches to",
+        [None, *lists],
+        format_func=lambda i: lists[i] if i else "All watched sets",
+        key="rec_destination",
+        help="Create named lists in Watchlist. Existing targets and other lists are preserved.",
+    )
+    if budget is not None:
+        filters = replace(filters, budget=min(D(str(budget)), filters.budget or D(str(budget))))
+    if order in finder.SORTS:
+        filters = replace(filters, sort=order)
+    filters = replace(filters, allowance=cents(extra))
+    if use_startup:
+        st.caption(
+            f"Startup minimums · {filters.percent}% off · Quality {filters.min_score}/100 · Confidence {filters.min_confidence}/100 · {filters.min_stars:g} stars. Other saved limits still apply."
+        )
+    collection.annotate(db, quotes)
+    finder.attach_history(db, quotes, now)
+    by_number = {s.number: s for s in suggestions}
+    groups = finder.shortlist(
+        [m for m in quotes if m.item.number in by_number], cfg, filters, watched
+    )
+    if not groups:
+        st.info(
+            "No discounts match these settings. Try Full catalog, a different interest or a lower estimate."
+        )
+        return
+    visit = current_visit(db, quotes)
+    groups = visit_filters(
+        db, quotes, groups, visit, finder.ranking(cfg, filters.sort), prefix="rec_"
+    )
+    if not groups:
+        return
+    if not (
+        st.session_state.get("rec_changes") == "Price drops"
+        and st.session_state.get("rec_drop_sort") in ("Largest $ drop", "Largest % drop")
+    ):
+        groups = finder.personal_order(groups, by_number, order)
+    comparisons = finder.comparison_groups(groups, quotes, cfg, filters, watched)
+    summary, export = st.columns([5, 1])
+    summary.caption(
+        f"{len(groups):,} matches · Compared with {t.when(visit.stamp)} · Pre-tax limits use the discount and dollar savings in Alerts. Confirm seller and missing charges."
+    )
+    export.download_button(
+        "CSV",
+        finder.export_picks(groups, cfg, visit),
+        file_name="recommended-deals.csv",
+        mime="text/csv",
+        on_click="ignore",
+        icon=":material/download:",
+    )
+    photos = st.checkbox("Show set photos", True, key="rec_photos")
+    for offset in range(0, len(groups), 3):
+        for col, group, comparison in zip(
+            st.columns(3), groups[offset : offset + 3], comparisons[offset : offset + 3]
+        ):
+            m = group[0]
+            n = m.item.number
+            saved = n in watched if destination is None else destination in m.list_ids
+            with col.container(border=True):
+                finder_card(group, cfg, photos, visit)
+                st.caption(by_number[n].reason)
+                if m.offer.total is None:
+                    st.caption(price_margin(m, cfg.alerts))
+                with st.container(horizontal=True, gap="xsmall"):
+                    if m.offer.url:
+                        st.link_button("Offer ↗", m.offer.url, key="rec_offer" + n)
+                    if st.button("Details", key="rec_detail" + n):
+                        inspect_pick(
+                            comparison, cfg, False, finder.previous_lows(db, comparison), visit
+                        )
+                    if st.button(
+                        "Saved" if saved else "Watch", key="rec_watch" + n, disabled=saved
+                    ):
+                        collection.add_watch(db, n, destination)
+                        st.rerun()
+                    if st.button(
+                        "", icon=":material/thumb_down:", help="Not for me", key="dismiss" + n
+                    ):
+                        collection.dismiss(db, n)
+                        st.rerun()
+
+
+def price_margin(m, rules):
+    limit = t.alert_ceiling(m.item, rules)
+    difference = limit - m.display_cost
+    label = "estimated" if m.allowance or m.offer.us_shipping is not None else "known"
+    if difference < 0:
+        return f"The {label} price is {money(-difference)} above your {money(limit)} pre-tax limit."
+    if difference == 0:
+        return f"At your {money(limit)} pre-tax limit. Any extra charge exceeds it."
+    return f"Up to {money(difference)} more in charges before exceeding your {money(limit)} pre-tax limit."
+
+
 def for_you(db, items, cfg, watched):
     profile = collection.owned(db)
     pending = collection.pending(db)
@@ -2449,9 +2580,9 @@ def for_you(db, items, cfg, watched):
     a, b, c = st.columns([2, 2, 1])
     seeds = a.multiselect(
         "More like",
-        list(profile),
-        format_func=lambda n: label(items, n),
-        placeholder="All owned sets",
+        [*profile, *pending],
+        format_func=lambda n: label(items, n) if n in profile else f"{n} · pending",
+        placeholder="All interests",
     )
     mode = b.selectbox("Show", ["Discounted sets", "Matches my startup filters", "Full catalog"])
     budget = c.number_input(
@@ -2464,15 +2595,10 @@ def for_you(db, items, cfg, watched):
     now = int(time())
     quotes = list(finder.offers(t.listings(db, cfg, now), now, cfg))
     hidden = finder.hidden_sets(db, quotes, now)
-    excluded = dismissed | profile.keys() | hidden.keys()
+    excluded = set(hidden)
     if hide_watch:
         excluded.update(watched)
-    suggestions = collection.recommend(
-        items,
-        {n: profile[n] for n in seeds} if seeds else profile,
-        excluded,
-        None if seeds else pending,
-    )
+    suggestions = collection.suggestions(db, items, seeds=seeds, exclude=excluded)
     if mode == "Full catalog":
         matches = [
             s for s in suggestions if budget is None or items[s.number].msrp <= D(str(budget))
@@ -2510,44 +2636,9 @@ def for_you(db, items, cfg, watched):
                 st.rerun()
             return
     else:
-        filters = (
-            finder.default_filters(db) if mode == "Matches my startup filters" else finder.Filters()
+        return personal_deals(
+            db, quotes, cfg, watched, suggestions, mode == "Matches my startup filters", budget, now
         )
-        if budget is not None:
-            filters = replace(filters, budget=min(D(str(budget)), filters.budget or D(str(budget))))
-        collection.annotate(db, quotes)
-        finder.attach_history(db, quotes, now)
-        groups = finder.shortlist(quotes, cfg, filters, watched)
-        cards = {g[0].item.number: g for g in groups}
-        matches = [s for s in suggestions if s.number in cards]
-        if matches:
-            st.caption(
-                f"{len(matches):,} discounted matches ranked by similarity · known costs before tax. Verify missing charges."
-            )
-            photos = st.checkbox("Show set photos", True, key="rec_photos")
-            for offset in range(0, len(matches), 3):
-                for col, s in zip(st.columns(3), matches[offset : offset + 3]):
-                    n = s.number
-                    group = cards[n]
-                    with col.container(border=True):
-                        finder_card(group, cfg, photos, None)
-                        st.caption(s.reason)
-                        with st.container(horizontal=True, gap="xsmall"):
-                            if st.button("Details", key="rec_detail" + n):
-                                inspect_pick(
-                                    group, cfg, False, finder.previous_lows(db, group), None
-                                )
-                            if st.button(
-                                "Watching" if n in watched else "Watch",
-                                key="rec_watch" + n,
-                                disabled=n in watched,
-                            ):
-                                t.save_watch(db, n, None, None)
-                                st.rerun()
-                            if st.button("Not for me", key="dismiss" + n):
-                                collection.dismiss(db, n)
-                                st.rerun()
-            return
     st.info("No matches here. Try Full catalog, clear the price limit or select other owned sets.")
 
 

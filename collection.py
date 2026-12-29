@@ -229,6 +229,7 @@ class Suggestion:
     number: str
     score: float
     reason: str
+    interest: str
 
 
 def tokens(item):
@@ -315,7 +316,11 @@ def recommend(items, profile, exclude=(), pending_sets=None):
             related.update(words.get(w, ()))
         best = None
         if subjects[n] in interests:
-            best = (42, f"Similar to {interests[subjects[n]]} · {subjects[n]} · exact set pending")
+            best = (
+                42,
+                f"Similar to {interests[subjects[n]]} · {subjects[n]} · exact set pending",
+                subjects[n],
+            )
         for other in sorted(related):
             seed = seeds[other]
             shared = [
@@ -354,7 +359,35 @@ def recommend(items, profile, exclude=(), pending_sets=None):
                     ("Favorite" if profile[other].favorite else "Owned")
                     + f" · {seed.name} (#{other}) · "
                     + ", ".join(detail),
+                    subjects[other] or seed.theme,
                 )
         if best:
-            output.append(Suggestion(n, best[0] + min(12, affinity[item.theme] * 3), best[1]))
+            output.append(
+                Suggestion(n, best[0] + min(12, affinity[item.theme] * 3), best[1], best[2])
+            )
     return sorted(output, key=lambda x: (-x.score, x.number))
+
+
+def suggestions(db, items, *, seeds=(), exclude=()):
+    """Keep personal alert eligibility consistent with the full recommendation pool."""
+    profile = owned(db)
+    candidates = pending(db)
+    skip = set(exclude) | dismissed(db) | profile.keys()
+    for numbers in candidates.values():
+        skip.update(numbers)
+    if seeds:
+        profile = {n: owner for n, owner in profile.items() if n in seeds}
+        candidates = {key: nums for key, nums in candidates.items() if key in seeds}
+    return recommend(items, profile, skip, candidates)
+
+
+def add_watch(db, number, group_id=None):
+    """Bookmark in one step without changing any existing targets or memberships."""
+    with db:
+        if not db.execute("SELECT 1 FROM catalog WHERE number=?", (number,)).fetchone():
+            raise ValueError("Unknown catalog number.")
+        db.execute("INSERT OR IGNORE INTO watch VALUES(?,NULL)", (number,))
+        if group_id is not None:
+            if group_id not in groups(db):
+                raise ValueError("This list no longer exists.")
+            db.execute("INSERT OR IGNORE INTO list_members VALUES(?,?)", (group_id, number))
