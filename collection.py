@@ -155,18 +155,20 @@ def members(db, group_id):
 
 
 def save_group(db, name, group_id=None):
+    with db:
+        return _write_group(db, name, group_id)
+
+
+def _write_group(db, name, group_id=None):
     name = name.strip()
     if not 1 <= len(name) <= 50:
         raise ValueError("Enter a list name of 1 to 50 characters.")
     try:
-        with db:
-            if group_id is None:
-                return db.execute("INSERT INTO watch_groups(name) VALUES(?)", (name,)).lastrowid
-            if not db.execute(
-                "UPDATE watch_groups SET name=? WHERE id=?", (name, group_id)
-            ).rowcount:
-                raise ValueError("List no longer exists.")
-            return group_id
+        if group_id is None:
+            return db.execute("INSERT INTO watch_groups(name) VALUES(?)", (name,)).lastrowid
+        if not db.execute("UPDATE watch_groups SET name=? WHERE id=?", (name, group_id)).rowcount:
+            raise ValueError("List no longer exists.")
+        return group_id
     except sqlite3.IntegrityError as exc:
         raise ValueError("That watchlist name already exists.") from exc
 
@@ -382,12 +384,25 @@ def suggestions(db, items, *, seeds=(), exclude=()):
 
 
 def add_watch(db, number, group_id=None):
-    """Bookmark in one step without changing any existing targets or memberships."""
+    add_watches(db, [number], group_id)
+
+
+def add_watches(db, numbers, group_id=None, *, new_name=None):
+    """Add a selection atomically, preserving all existing targets and memberships."""
+    numbers = list(dict.fromkeys(numbers))
+    if not numbers:
+        raise ValueError("Choose at least one set.")
     with db:
-        if not db.execute("SELECT 1 FROM catalog WHERE number=?", (number,)).fetchone():
-            raise ValueError("Unknown catalog number.")
-        db.execute("INSERT OR IGNORE INTO watch VALUES(?,NULL)", (number,))
-        if group_id is not None:
-            if group_id not in groups(db):
-                raise ValueError("This list no longer exists.")
-            db.execute("INSERT OR IGNORE INTO list_members VALUES(?,?)", (group_id, number))
+        if new_name is not None:
+            if group_id is not None:
+                raise ValueError("Select an existing list or create a new one.")
+            group_id = _write_group(db, new_name)
+        if group_id is not None and group_id not in groups(db):
+            raise ValueError("This list no longer exists.")
+        for n in numbers:
+            if not db.execute("SELECT 1 FROM catalog WHERE number=?", (n,)).fetchone():
+                raise ValueError("Unknown catalog number.")
+            db.execute("INSERT OR IGNORE INTO watch VALUES(?,NULL)", (n,))
+            if group_id is not None:
+                db.execute("INSERT OR IGNORE INTO list_members VALUES(?,?)", (group_id, n))
+    return group_id

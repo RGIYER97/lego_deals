@@ -899,6 +899,138 @@ def visit_filters(db, quotes, groups, visit, rank, prefix="find_"):
     return groups
 
 
+def table_view(slot, key):
+    if key not in st.session_state:
+        st.session_state[key] = st.session_state.get("prefer_table", False)
+    active = slot.checkbox(
+        "Compact table", key=key, help="Compare matching sets, select rows and save them together."
+    )
+    st.session_state.prefer_table = active
+    return active
+
+
+def deal_table(
+    db, groups, comparisons, cfg, watched, visit, *, demo=False, reasons=None, destination=None
+):
+    """Row selections belong to this exact ordering, never a replacement set after filtering."""
+    prefix = "personal" if reasons is not None else "deals"
+    picks = [g[0] for g in groups]
+    rows = []
+    for m in picks:
+        item, o = m.item, m.offer
+        cost = (
+            "Delivered"
+            if o.total is not None
+            else "Estimated"
+            if m.allowance or o.us_shipping is not None
+            else "Incomplete"
+        )
+        rows.append(
+            {
+                "Set": f"{item.number} · {item.name}",
+                "Store": o.market,
+                "Price": float(m.display_cost),
+                "Costs": cost,
+                "Off": float(m.display_percent),
+                "Save": float(m.display_savings),
+                "Stars": float(item.stars) if item.stars else None,
+                "Quality": m.result.score,
+                "Confidence": m.result.confidence_score,
+                "Seller": m.result.reliability,
+                "Offer": o.url or None,
+                **({"Since visit": visit.change(m) or "—"} if visit else {}),
+                **({"Why": reasons[item.number].reason} if reasons is not None else {}),
+                "Watched": item.number in watched,
+                "Pieces": item.pieces,
+                "Retail": float(item.msrp),
+                "MSRP verified": item.verified,
+                "Condition": t.advertised_condition(o, m.origin),
+                "Extra allowance": float(m.allowance),
+                "Checked": t.when(m.seen),
+            }
+        )
+    st.caption(
+        "Select rows to total one of each set or inspect an offer. Prices are before tax. Incomplete and estimated costs can change at checkout."
+    )
+    identity = tuple((m.item.number, m.offer.market, m.offer.id, m.display_cost) for m in picks)
+    selection = st.dataframe(
+        rows,
+        hide_index=True,
+        width="stretch",
+        height=min(620, 39 + 35 * len(rows)),
+        selection_mode="multi-row",
+        on_select="rerun",
+        key=f"{prefix}_grid_{hash(identity)}",
+        column_config={
+            "Set": st.column_config.TextColumn(width="medium", pinned=True),
+            "Offer": st.column_config.LinkColumn(display_text="Open"),
+            "Off": st.column_config.NumberColumn(format="%.1f%%"),
+            "Stars": st.column_config.NumberColumn(format="%.1f ★"),
+            **{
+                name: st.column_config.NumberColumn(format="$%.2f")
+                for name in ("Price", "Save", "Retail", "Extra allowance")
+            },
+        },
+    )
+    indices = selection.selection.rows
+    if not indices:
+        return
+    chosen = [groups[i] for i in indices]
+    numbered = {picks[i].item.number: i for i in indices}
+    cost = sum(g[0].display_cost for g in chosen)
+    saving = sum(g[0].display_savings for g in chosen)
+    unknown = sum(g[0].offer.total is None for g in chosen)
+    st.markdown(f"**{len(chosen)} selected · {money(cost)} before tax · Save {money(saving)}**")
+    if unknown:
+        st.caption(
+            f"{unknown} of {len(chosen)} need confirmation of shipping or fees. Each offer is priced separately."
+        )
+    a, b, c = st.columns([3, 1, 1], vertical_alignment="bottom")
+    n = a.selectbox(
+        "Inspect selection",
+        list(numbered),
+        format_func=lambda n: f"{n} · {picks[numbered[n]].item.name}",
+        key=prefix + "_inspect",
+    )
+    if b.button("Details", key=prefix + "_details", width="stretch"):
+        group = comparisons[numbered[n]]
+        inspect_pick(group, cfg, demo, finder.previous_lows(db, group), visit)
+    c.download_button(
+        "Selected CSV",
+        finder.export_picks(chosen, cfg, visit),
+        "selected-deals.csv",
+        "text/csv",
+        on_click="ignore",
+    )
+    if demo:
+        return
+    lists = collection.groups(db)
+    options = [None, *lists, "new"]
+    a, b, c = st.columns([2, 2, 1.5], vertical_alignment="bottom")
+    gid = a.selectbox(
+        "Add selection to",
+        options,
+        index=options.index(destination) if destination in options else 0,
+        format_func=lambda i: (
+            "All watched sets" if i is None else "Create a new list…" if i == "new" else lists[i]
+        ),
+        key=prefix + "_bulk_list",
+    )
+    name = (
+        b.text_input("New list name", max_chars=50, key=prefix + "_new_list")
+        if gid == "new"
+        else None
+    )
+    if c.button("Watch selected", type="primary", key=prefix + "_bulk_save", width="stretch"):
+        try:
+            collection.add_watches(db, numbered, None if gid == "new" else gid, new_name=name)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state.bulk_saved = len(numbered)
+            st.rerun()
+
+
 def show_finder(db, quotes, cfg, watched, demo, library, hidden):
     visit = None
     if not demo and (saved_number := st.session_state.pop("watch_saved", None)):
@@ -912,7 +1044,11 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         key = (m.item.number, finder.price_basis(m))
         lowest[key] = min(m.price, lowest.get(key, m.price))
     if not demo and (number := st.session_state.pop("last_hidden", None)):
-        st.toast(f"Set {number} hidden. Use Hidden to restore it.")
+        a, b = st.columns([6, 1])
+        a.info(f"Set {number} hidden. Restore it anytime in Hidden.")
+        if b.button("Undo", key="undo_hidden"):
+            finder.restore_set(db, number)
+            st.rerun()
     search, budget, buffer, order = st.columns([1.85, 1, 1.15, 1.3])
     query = search.text_input("Find a set", placeholder="Name, number or theme", key="find_query")
     price = budget.number_input(
@@ -1119,7 +1255,7 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         if not groups:
             return
     since = f" · Compared with {t.when(visit.stamp)}" if visit else ""
-    summary, export = st.columns([5, 1], vertical_alignment="center")
+    summary, layout, export = st.columns([4, 1.4, 1], vertical_alignment="center")
     export.download_button(
         "CSV",
         finder.export_picks(groups, cfg, visit),
@@ -1134,6 +1270,8 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         f"**{len(groups):,} {'set' if len(groups) == 1 else 'sets'}**{since} · {price_label}. Check missing charges and launch MSRP."
     )
     comparisons = finder.comparison_groups(groups, quotes, cfg, filters, watched)
+    if table_view(layout, "deal_layout"):
+        return deal_table(db, groups, comparisons, cfg, watched, visit, demo=demo)
     for offset in range(0, len(groups), 3):
         for col, visible, group in zip(
             st.columns(3), groups[offset : offset + 3], comparisons[offset : offset + 3]
@@ -1966,6 +2104,10 @@ def show_watchlist(db, items, cfg, watched):
                         )
                     )
                     st.markdown(f"**{money(o.known_cost)}** {basis}")
+                    if check.extra:
+                        st.caption(
+                            f"Alert cost {money(check.estimated_cost)} with {money(check.extra)} extra for missing charges."
+                        )
                     if check.matches:
                         st.success("Matches now")
                     elif check.blockers or check.price_conflict:
@@ -2204,6 +2346,7 @@ def alert_controls(db, cfg):
     st.caption(
         "Only new qualifying matches and configured price changes trigger notifications. Existing watch targets can narrow the rules further."
     )
+    preview = False
     with st.expander("Smart alert rules"), st.form("alert_rules"):
         a, b, c = st.columns(3)
         pieces = a.number_input("Minimum pieces", 1, value=rules.min_pieces)
@@ -2213,6 +2356,14 @@ def alert_controls(db, cfg):
         stars = b.number_input("Minimum fan stars", 0.0, 5.0, float(rules.min_stars), step=0.1)
         repeat = c.number_input(
             "Repeat after drop (%)", 0.1, 100.0, float(rules.repeat_drop), step=0.5
+        )
+        allowance = b.number_input(
+            "Alert allowance ($)",
+            0.0,
+            999999.99,
+            float(rules.allowance),
+            step=1.0,
+            help="Reserve this amount for uncertain shipping and fees before testing the discount and savings. Included US shipping estimates count toward it. Confirmed totals stay unchanged.",
         )
         confidence = a.number_input("Minimum purchase confidence", 0, 100, rules.min_confidence)
         skip_owned = b.checkbox("Skip owned sets", rules.skip_owned)
@@ -2237,8 +2388,12 @@ def alert_controls(db, cfg):
         st.caption(
             "Zero stars includes unrated sets. Best deals requires verified launch MSRP, an eligible seller and a complete checkout price. Different-seller alerts apply to general catalog matches."
         )
-        if st.form_submit_button("Save alert rules", type="primary"):
+        with st.container(horizontal=True):
+            save = st.form_submit_button("Save alert rules", type="primary")
+            preview = st.form_submit_button("Preview without saving")
+        if save or preview:
             updated = AlertRules(
+                allowance=cents(allowance),
                 min_pieces=pieces,
                 min_off=percent,
                 savings=savings,
@@ -2256,16 +2411,31 @@ def alert_controls(db, cfg):
                 qualified_only=qualified,
                 seller_changes=sellers,
             )
-            t.save_config(db, cfg.model_copy(update={"alerts": updated}))
-            st.rerun()
+            if save:
+                t.save_config(db, cfg.model_copy(update={"alerts": updated}))
+                st.rerun()
+    now = int(time())
+    matches = t.alert_preview(db, cfg, now)
+    if preview:
+        baseline = {i.number for i, _, _ in matches}
+        rules = updated
+        matches = t.alert_preview(db, cfg.model_copy(update={"alerts": rules}), now)
+        proposed = {i.number for i, _, _ in matches}
+        st.info(
+            f"Preview only · {len(proposed)} matching sets vs {len(baseline)} saved · {len(proposed - baseline)} added · {len(baseline - proposed)} removed. Your saved alert rules are unchanged."
+        )
+    if rules.allowance:
+        st.caption(
+            f"Reserving {money(rules.allowance)} for uncertain charges, including any US shipping estimate. A delivered target still requires confirmed costs."
+        )
     if rules.recommended_only:
         st.caption(
             "Alerts are limited to your recommendations. Add sets in My collection to change what matches."
         )
-    matches = t.alert_preview(db, cfg, int(time()))
-    with st.expander(f"Current matches · {len(matches):,} offers"):
+    title = "Preview matches" if preview else "Current matches"
+    with st.expander(f"{title} · {len(matches):,} offers", expanded=preview):
         st.caption(
-            "Saved rules applied to recent quotes, including previously alerted deals. Only fresh checks can send a notification. Prices include all known charges."
+            "Recent quotes include previously alerted deals. Only fresh checks can send notifications. Alert cost includes the allowance for unknown charges when configured."
         )
         if matches:
             st.dataframe(
@@ -2274,6 +2444,10 @@ def alert_controls(db, cfg):
                         "Set": f"{i.number} · {i.name}",
                         "Store": o.market,
                         "Known cost": float(o.known_cost),
+                        "Alert cost": float(o.known_cost + o.extra_cost(rules.allowance)),
+                        "Room left": float(
+                            t.alert_ceiling(i, rules) - o.known_cost - o.extra_cost(rules.allowance)
+                        ),
                         "Delivery": "Confirmed"
                         if o.total is not None
                         else ("US estimate" if o.us_shipping is not None else "Check charges"),
@@ -2289,6 +2463,11 @@ def alert_controls(db, cfg):
                 width="stretch",
                 column_config={
                     "Known cost": st.column_config.NumberColumn(format="$%.2f"),
+                    "Alert cost": st.column_config.NumberColumn(format="$%.2f"),
+                    "Room left": st.column_config.NumberColumn(
+                        format="$%.2f",
+                        help="Remaining room under the discount and dollar savings limits, before individual watch targets.",
+                    ),
                     "Offer": st.column_config.LinkColumn(display_text="Open"),
                 },
             )
@@ -2497,7 +2676,7 @@ def personal_deals(db, quotes, cfg, watched, suggestions, use_startup, budget, n
     ):
         groups = finder.personal_order(groups, by_number, order)
     comparisons = finder.comparison_groups(groups, quotes, cfg, filters, watched)
-    summary, export = st.columns([5, 1])
+    summary, layout, export = st.columns([4, 1.4, 1])
     summary.caption(
         f"{len(groups):,} matches · Compared with {t.when(visit.stamp)} · Pre-tax limits use the discount and dollar savings in Alerts. Confirm seller and missing charges."
     )
@@ -2509,6 +2688,10 @@ def personal_deals(db, quotes, cfg, watched, suggestions, use_startup, budget, n
         on_click="ignore",
         icon=":material/download:",
     )
+    if table_view(layout, "personal_layout"):
+        return deal_table(
+            db, groups, comparisons, cfg, watched, visit, reasons=by_number, destination=destination
+        )
     photos = st.checkbox("Show set photos", True, key="rec_photos")
     for offset in range(0, len(groups), 3):
         for col, group, comparison in zip(
@@ -2578,20 +2761,32 @@ def for_you(db, items, cfg, watched):
                 collection.dismiss(db, n, False)
                 st.rerun()
     a, b, c = st.columns([2, 2, 1])
+    if "rec_seeds" in st.session_state:
+        st.session_state.rec_seeds = [
+            n for n in st.session_state.rec_seeds if n in profile or n in pending
+        ]
+    if st.session_state.get(
+        "rec_destination"
+    ) and st.session_state.rec_destination not in collection.groups(db):
+        st.session_state.pop("rec_destination")
     seeds = a.multiselect(
         "More like",
         [*profile, *pending],
+        key="rec_seeds",
         format_func=lambda n: label(items, n) if n in profile else f"{n} · pending",
         placeholder="All interests",
     )
-    mode = b.selectbox("Show", ["Discounted sets", "Matches my startup filters", "Full catalog"])
+    mode = b.selectbox(
+        "Show", ["Discounted sets", "Matches my startup filters", "Full catalog"], key="rec_mode"
+    )
     budget = c.number_input(
         "Max retail ($)" if mode == "Full catalog" else "Max price ($)",
         0.01,
         value=None,
         placeholder="Any",
+        key="rec_retail_budget" if mode == "Full catalog" else "rec_budget",
     )
-    hide_watch = st.checkbox("Skip sets already watched")
+    hide_watch = st.checkbox("Skip sets already watched", key="rec_skip_watch")
     now = int(time())
     quotes = list(finder.offers(t.listings(db, cfg, now), now, cfg))
     hidden = finder.hidden_sets(db, quotes, now)
@@ -2667,6 +2862,16 @@ def main():
             key="navigation",
             label_visibility="collapsed",
         )
+    # Streamlit otherwise drops filter widgets when their page is no longer rendered.
+    for key in list(st.session_state):
+        if (
+            page != "For you"
+            and key.startswith("rec_")
+            and not key.startswith(("rec_watch", "rec_detail", "rec_offer", "rec_mark_seen"))
+        ):
+            st.session_state[key] = st.session_state[key]
+        if page != "Deals" and (key.startswith("find_") or key == "finder_photos"):
+            st.session_state[key] = st.session_state[key]
     with closing(preview() if demo else t.connect()) as db:
         cfg = t.settings(db)
         items = t.catalog(db)
@@ -2720,6 +2925,12 @@ def main():
         if demo:
             st.warning(
                 "DEMO   /   Fictional listings, sellers and history. Turn off Explore demo to use your own data."
+            )
+        if saved := st.session_state.pop("bulk_saved", None):
+            st.success(
+                f"Watching {saved} selected sets. Existing price targets are unchanged."
+                if saved != 1
+                else "Watching the selected set. Existing price targets are unchanged."
             )
         if page != "Deals":
             st.title({"Browse sets": "Set catalog"}.get(page, page))

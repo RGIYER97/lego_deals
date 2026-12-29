@@ -89,6 +89,7 @@ BANDS = [(400, 20, 100), (200, 25, 50), (100, 25, 25), (50, 30, 15), (0, 35, 10)
 
 
 class AlertRules(Model):
+    allowance: Money = D(0)
     min_pieces: int = Field(default=201, ge=1)
     min_off: D = Field(default=30, ge=0, le=100)
     savings: Money = D(0)
@@ -178,6 +179,13 @@ class Offer(Model):
     def known_cost(self):
         shipping = self.shipping if self.shipping is not None else self.us_shipping
         return self.price + (shipping or 0) + (self.fees or 0)
+
+    def extra_cost(self, allowance):
+        """Additional amount for unknown charges after any included shipping estimate."""
+        if self.total is not None:
+            return D(0)
+        included = self.us_shipping if self.shipping is None else None
+        return max(D(0), allowance - (included or 0))
 
     @property
     def total(self):

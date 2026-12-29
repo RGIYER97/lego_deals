@@ -305,3 +305,20 @@ def test_recommendation_grid_shares_baseline_and_watches(tmp_path, monkeypatch):
     app.button(key="rec_mark_seen").click().run()
     app.sidebar.radio[0].set_value("Deals").run()
     assert not app.exception and app.button(key="mark_seen").disabled
+
+
+def test_batch_bookmarks_preserve_targets_and_rollback_new_lists(db):
+    original = c.save_group(db, "Old")
+    t.save_watch(db, "10316", 290, 255)
+    c.add_watch(db, "10316", original)
+    new = c.add_watches(db, ["10316", "10318", "10316"], new_name="Next")
+    assert c.members(db, original) == {"10316"}
+    assert c.members(db, new) == {"10316", "10318"}
+    assert t.item_targets(db) == {"10316": 255}
+    assert t.watchlist(db) == {"10316": 290, "10318": None}
+    with pytest.raises(ValueError):
+        c.add_watches(db, ["10294", "unknown"], new_name="Invalid")
+    with pytest.raises(ValueError):
+        c.add_watches(db, ["10294"], new_name="  NEXT  ")
+    assert "10294" not in t.watchlist(db)
+    assert c.groups(db) == {original: "Old", new: "Next"}

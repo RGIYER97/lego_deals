@@ -120,10 +120,7 @@ class Pick(Discount):
 
     def with_allowance(self, amount):
         """Return a separate view when a search simulates unknown charges."""
-        # An included US estimate already covers part of the user's shipping allowance.
-        extra = (
-            max(D(0), amount - (self.offer.us_shipping or 0)) if self.offer.total is None else D(0)
-        )
+        extra = self.offer.extra_cost(amount)
         return self if extra == self.allowance else replace(self, allowance=extra)
 
     @property

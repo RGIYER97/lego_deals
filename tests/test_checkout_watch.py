@@ -216,3 +216,98 @@ def test_drop_controls_require_real_savings_and_recover_when_cleared(tmp_path, m
     app.button(key="inspect_10316").click().run()
     assert not app.exception
     assert any("Previously $400.00" in x.value for x in app.text)
+
+
+@pytest.mark.parametrize(
+    "extra,expected",
+    [
+        ({}, 10),
+        ({"shipping": 5}, 10),
+        ({"us_shipping": 4}, 6),
+        ({"us_shipping": 15}, 0),
+        ({"shipping": 0, "fees": 0}, 0),
+        ({"shipping": 3, "us_shipping": 5, "fees": 1}, 0),
+    ],
+)
+def test_allowance_is_shared_by_grid_and_alerts(db, extra, expected):
+    e = quote(db, 300, **extra)
+    original = e[1].model_dump()
+    (pick,) = f.offers([e], NOW, CFG)
+    rules = AlertRules(allowance=10)
+    check = t.watch_progress([e], {"10316": None}, {}, NOW, rules)["10316"]
+    assert check.extra == expected
+    assert pick.with_allowance(D(10)).display_cost == check.estimated_cost
+    assert e[1].model_dump() == original
+
+
+def test_allowance_watch_price_boundary_and_target_basis(db):
+    rules = AlertRules(allowance=5)
+
+    def check(price, goal=None):
+        return t.watch_progress(
+            [quote(db, price)],
+            {"10316": goal},
+            {"10316": D(345)} if goal is None else {},
+            NOW,
+            rules,
+        )["10316"]
+
+    assert check(345).gap == D("0.01")
+    assert check("344.99").matches
+    assert check("344.99", 350).blockers == ("Delivery cost missing",)
+    assert check(300).basis == "item"
+
+
+def test_changing_allowance_cannot_manufacture_price_drops(db):
+    current = quote(db, 345)
+    other = quote(db, 360, "Target", shipping=0, fees=0)
+    t.save_config(db, CFG.model_copy(update={"alerts": AlertRules(allowance=3)}))
+    (first,) = t.notify(db, [current, other], {}, NOW)
+    assert "$345.00" in first and "Est. $348.00" in first
+    assert D(db.execute("SELECT price FROM target_hits").fetchone()[0]) == 345
+    for allowance in (10, 0):
+        t.save_config(db, CFG.model_copy(update={"alerts": AlertRules(allowance=allowance)}))
+        assert not t.notify(db, [current, other], {}, NOW)
+    assert len(t.notify(db, [quote(db, 315)], {}, NOW)) == 1
+
+
+def test_allowance_can_change_best_store_and_never_confirms_delivery(db):
+    cfg = Settings(zip_code="10001", alerts=AlertRules(allowance=10))
+    t.save_config(db, cfg)
+    entries = [quote(db, 300), quote(db, 305, "Target", shipping=0, fees=0)]
+    for _, offer, *_ in entries:
+        t.record(db, "10316", offer, "Live", CFG.zip_code, NOW)
+    assert t.alert_preview(db, cfg, NOW)[0][1].market == "Target"
+    assert "Target" in t.notify(db, entries, {}, NOW)[0]
+    assert not t.alert_preview(
+        db, cfg.model_copy(update={"alerts": AlertRules(allowance=10, min_off=40)}), NOW
+    )
+    assert not t.notify(db, [entries[0]], {"10316": D(320)}, NOW)
+
+
+def test_preview_saves_only_on_request_and_filters_survive_navigation(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "HOME", tmp_path)
+    with closing(t.connect()) as db, db:
+        t.save_config(db, CFG)
+        t.record(db, "10316", quote(db, 345)[1], "Live", CFG.zip_code, int(time()))
+    app = AppTest.from_file(str(t.ROOT / "app.py"), default_timeout=25).run()
+    app.text_input(key="find_query").set_value("Rivendell")
+    app.selectbox(key="find_sort").set_value("Lowest price")
+    app.checkbox(key="deal_layout").check().run()
+    assert not app.exception and app.dataframe[0].value["Price"].tolist() == [345]
+    app.sidebar.radio[0].set_value("Alerts").run()
+    next(w for w in app.number_input if w.label == "Alert allowance ($)").set_value(5)
+    next(w for w in app.main.button if w.label == "Preview without saving").click().run()
+    assert not app.exception and any("0 matching sets vs 1 saved" in w.value for w in app.info)
+    with closing(t.connect()) as db:
+        assert not t.settings(db).alerts.allowance
+        assert not db.execute("SELECT * FROM notices").fetchall()
+        assert not db.execute("SELECT * FROM target_hits").fetchall()
+    next(w for w in app.main.button if w.label == "Save alert rules").click().run()
+    with closing(t.connect()) as db:
+        assert t.settings(db).alerts.allowance == 5
+    app.sidebar.radio[0].set_value("Deals").run()
+    assert not app.exception
+    assert app.text_input(key="find_query").value == "Rivendell"
+    assert app.selectbox(key="find_sort").value == "Lowest price"
+    assert app.checkbox(key="deal_layout").value

@@ -23,6 +23,16 @@ Double-click **Open LEGO Deal Finder.command**. If the dashboard is already runn
 - **Compare** or **Details** shows one matching offer per store. Choose a store for its seller checks, charges and prior 30-day low when available. The low uses local observations for the same set and condition across stores, comparing item prices and delivered totals separately. Choose **Verify this listing** to enter confirmed details.
 - The bookmark saves the set to **Watchlist**, where you can adjust alert targets. **Filters → Show set photos** controls catalog photos loaded by set number from Brickset. Check the seller’s own listing for condition.
 
+### Compare several sets at once
+
+Turn on **Compact table** in **Deals → Top picks** or the discounted views of **For you**. The table uses the same leading offer per set as the cards. Click a heading to sort, or use the main sort control to change how the leading offer is chosen. Open **Details** for the selected set to check other stores and seller evidence.
+
+1. Select rows to total one copy of each set. The total and savings include any estimate you entered. Each quote is priced separately before tax. Combined shipping and cart promotions can change the actual total.
+2. Use **Selected CSV** to download just those deals. The main **CSV** includes every filtered result in the finder’s sort order.
+3. Under **Add selection to**, choose all watches, a named list or **Create a new list…**. Click **Watch selected**. Existing targets and other memberships stay intact. Changing which sets are displayed or their order can clear the selection.
+
+Your view and filters stay available when you switch sidebar pages during a session. Save a search or update startup filters to keep Top picks filters after a reload. If you hide a set accidentally, use **Undo** on the confirmation or restore it later under **Hidden**.
+
 ### Personalize the finder
 
 - **My collection** tracks sets, quantities and favorites on this device. Search by name or number, paste numbers, or preview a UTF-8 CSV with SetNumber and optional Quantity. Repeated rows add up. Importing replaces the quantity for matching sets and preserves other sets and favorites. You can also add individual sets from **Browse sets** or a deal’s details. **Export quantities** downloads just the numbers and counts.
@@ -45,7 +55,7 @@ Enter **Missing charges ($)** on Top picks to see which offers stay below retail
 
 - The estimate applies once per incomplete offer. When the price already includes a US shipping estimate, only the difference is added. For example, an $8 allowance adds $3 if a $5 shipping estimate is already included. Cards, budget and savings filters, price sorts and the comparison table use the adjusted cost. **Lowest price** can switch stores when the estimate changes. **Delivered only** always requires actual shipping and fee quotes.
 - Saved searches remember this amount. CSV exports keep the estimate separate from reported costs. The checkout calculator starts with the estimate and lets you replace it for an individual quote.
-- Price history, visit changes, seller checks, alerts, deal scores and store gaps continue to use reported amounts. The estimate never changes a stored quote.
+- Price history, visit changes, seller checks, deal scores and store gaps use reported amounts. This browsing estimate never changes a stored quote or your notification rules. Set a separate **Alert allowance ($)** under **Smart alert rules** if you want a similar check for alerts.
 
 ### Price history, hidden sets and exports
 
@@ -68,7 +78,7 @@ Open **Deals → Top picks** and select **New since last visit** for sets that j
 
 In **Price drops**, set **Minimum drop ($)** and choose **Largest $ drop** or **Largest % drop**. When multiple stores cut prices on one set, the leading offer reflects that choice. **Current sort** uses your existing Top picks order. Open the card to see the previous known cost, or export the results to get the previous cost and dollar and percentage drops.
 
-This is a single-user local dashboard. Opening Top picks in a fresh browser session, including a page reload, starts a visit. The first visit saves a starting point. Each subsequent visit compares with the previous one. The comparison stays fixed while you search, sort, navigate or use **Refresh listings**. The scheduled scanner and demo do not advance it. **Mark all seen** resets the comparison to all current picks, including those hidden by filters.
+This is a single-user local dashboard. Opening Top picks or a matching personalized deal feed in a fresh browser session, including a page reload, starts a visit. The first visit saves a starting point. Each subsequent visit compares with the previous one. The comparison stays fixed while you search, sort, navigate or use **Refresh listings**. The scheduled scanner and demo do not advance it. **Mark all seen** resets the comparison to all current picks, including those hidden by filters.
 
 ### Exploring discounts
 
@@ -171,13 +181,16 @@ You can filter or sort by either score. Open **Details** or **Compare** for a br
 **Watchlist** compares your targets with recent live quotes. Filter by **Matches now**, **Price drop needed**, **Check rules** or **No recent offer**. Each card shows the closest applicable offer and lets you compare other stores or edit targets.
 
 - A set can match either its item target or its delivered target. Both paths must also meet the smart alert rules. An incomplete quote cannot satisfy a delivered target.
-- The required drop is the smallest item price reduction that meets both the selected target and your discount rules, assuming known charges stay the same. The price ceiling rounds down to a cent. Conflicting rules, missing evidence and unconfirmed shipping are shown separately.
+- The required drop is the smallest item price reduction that meets both the selected target and your discount rules, assuming known charges and the alert allowance stay the same. The price ceiling rounds down to a cent. Conflicting rules, missing evidence and unconfirmed shipping are shown separately.
 - Viewing a match never issues or resets a notification. Manual quotes, stale listings and offers excluded by the basic safety checks stay out of this view.
 
 ### Smart alerts
 
 Open **Alerts → Smart alert rules**. The defaults are at least 201 pieces and 30% off. Change the minimum pieces, discount, dollar savings, deal quality, purchase confidence and fan stars. Owned sets are skipped by default. You can limit all alerts to one named list. Optionally require watched sets, confirmed delivered totals, sellers meeting your minimums or fully qualifying Best deals. **Current matches** previews saved rules against recent offers without sending or resetting notifications.
 
+- **Preview without saving** compares the proposed rules with the saved rules using the same current offers. The summary counts distinct sets added and removed. The table shows matching offers, so a set may appear more than once. Previewing leaves saved settings, notifications and repeat-alert history untouched. Use **Save alert rules** to apply the changes.
+- **Alert allowance ($)** defaults to zero. Enter a reserve for uncertain shipping and fees. For a $60 item with $5 estimated US shipping, an $8 allowance raises the price used for the alert from $65 to $68. An explicit shipping quote is a known charge. A complete delivered quote gets no reserve.
+- **Alert cost** applies the reserve to percentage and dollar savings checks, offer ranking and watchlist progress. **Room left** shows how much more the price can rise under those two savings rules. Item targets still use the item price. A reserve cannot establish delivery costs, improve confidence or create a price drop. Repeat alerts compare reported costs.
 - Watchlist targets narrow these rules. Missing charges never satisfy a delivered target. Every known charge counts toward the discount. The alert labels incomplete quotes and unverified MSRP.
 - A match can alert again after a further price drop (5% by default) or after an observed price above the limit returns to target. You can disable alerts for smaller price drops from a different seller on general catalog matches.
 - Alerts skip known seller risks, discounts of 70% or more and explicit buyer protection exclusions. Manual quotes and demo examples never issue alerts.

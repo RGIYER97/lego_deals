@@ -481,7 +481,12 @@ class AlertCheck:
     limit: D | None
     gap: D
     blockers: tuple[str, ...]
-    price_conflict: str = ""
+    price_conflict: str
+    extra: D
+
+    @property
+    def estimated_cost(self):
+        return self.offer.known_cost + self.extra
 
     @property
     def matches(self):
@@ -492,7 +497,8 @@ class AlertCheck:
         return (
             bool(self.blockers or self.price_conflict),
             self.gap,
-            self.offer.known_cost,
+            self.estimated_cost,
+            self.offer.total is None,
             -self.result.score,
             -self.seen,
         )
@@ -534,6 +540,7 @@ def alert_checks(entries, watched, item_limits, stamp, rules, *, preview):
         item_limit = item_limits.get(item.number)
         price = offer.known_cost
         ceiling = alert_ceiling(item, rules)
+        extra = offer.extra_cost(rules.allowance)
         blockers = []
         if item.pieces < rules.min_pieces:
             blockers.append(f"Needs {rules.min_pieces:,}+ pieces")
@@ -569,7 +576,9 @@ def alert_checks(entries, watched, item_limits, stamp, rules, *, preview):
             reasons = list(blockers)
             if basis == "delivered" and offer.total is None and not rules.delivered_only:
                 reasons.append("Delivery cost missing")
-            gap = max(D(0), price - ceiling, target_price - limit if limit is not None else D(0))
+            gap = max(
+                D(0), price + extra - ceiling, target_price - limit if limit is not None else D(0)
+            )
             conflict = ""
             if price - gap <= item.msrp * D(".30"):
                 conflict = "Target conflicts with the 70% discount exclusion"
@@ -578,13 +587,14 @@ def alert_checks(entries, watched, item_limits, stamp, rules, *, preview):
             yield (
                 item,
                 AlertCheck(
-                    offer, result, origin, seen, basis, limit, gap, tuple(reasons), conflict
+                    offer, result, origin, seen, basis, limit, gap, tuple(reasons), conflict, extra
                 ),
             )
 
 
 def best_target_prices(entries, watched, item_limits, stamp, rules, *, preview=False):
     best = {}
+    held = set()
     for item, check in alert_checks(entries, watched, item_limits, stamp, rules, preview=preview):
         # A price miss rearms alerts. Missing information must not rearm them.
         if check.blockers:
@@ -592,10 +602,19 @@ def best_target_prices(entries, watched, item_limits, stamp, rules, *, preview=F
         offer = check.offer
         condition = "Sealed" if offer.condition == "Unconfirmed new" else offer.condition
         key = (item.number, condition, check.basis)
-        rank = (not check.matches, offer.known_cost, -check.result.score)
+        # A hypothetical charge alone cannot rearm an already sent alert.
+        if (
+            not check.matches
+            and check.extra
+            and offer.known_cost <= alert_ceiling(item, rules)
+            and (check.limit is None or offer.price <= check.limit)
+        ):
+            held.add(key)
+            continue
+        rank = (not check.matches, check.estimated_cost, offer.total is None, -check.result.score)
         if key not in best or rank < best[key][0]:
             best[key] = rank, check.limit, item, offer, check.result, check.origin
-    return best
+    return {key: row for key, row in best.items() if not (key in held and row[0][0])}
 
 
 def watch_progress(entries, watched, item_limits, stamp, rules):
@@ -649,7 +668,9 @@ def alert_preview(db, cfg, stamp):
     for rank, _, item, offer, result, origin in matches.values():
         if not rank[0]:
             unique[key_for(offer, origin)] = item, offer, result
-    return sorted(unique.values(), key=lambda row: row[1].known_cost)
+    return sorted(
+        unique.values(), key=lambda row: row[1].known_cost + row[1].extra_cost(cfg.alerts.allowance)
+    )
 
 
 def notify(db, entries, watched, stamp):
@@ -660,7 +681,9 @@ def notify(db, entries, watched, stamp):
     )
     alerted = set()
     for key, (rank, limit, item, offer, result, origin) in best.items():
-        missed, price, _ = rank
+        # Repeat notifications always compare reported costs, never simulated changes.
+        missed = rank[0]
+        price = offer.known_cost
         lookup = "number=? AND condition=? AND basis=?"
         if missed:
             db.execute("DELETE FROM target_hits WHERE " + lookup, key)
@@ -705,6 +728,9 @@ def notify(db, entries, watched, stamp):
             f"${price:.2f} {basis} · ${item.msrp:.2f} {reference} · {offer.market} · "
             f"{advertised_condition(offer, origin)}"
         )
+        if extra := offer.extra_cost(rules.allowance):
+            estimated = price + extra
+            summary += f" · Est. ${estimated:.2f} with ${extra:.2f} extra ({100 * (1 - estimated / item.msrp):.1f}% off)"
         if origin in discovery.PROVIDERS:
             summary += f" via {origin}"
         if limit:
