@@ -216,7 +216,7 @@ def restore_set(db, number):
         db.execute("DELETE FROM hidden_sets WHERE number=?", (number,))
 
 
-def hidden_sets(db, quotes, now):
+def hidden_sets(db, quotes, now, *, persist=True):
     """Apply persistent preferences to Top picks only. Never change watch or alert state."""
     hidden = {
         n: (mode, stamp, basis, price)
@@ -235,6 +235,8 @@ def hidden_sets(db, quotes, now):
             mode, _, basis, price = hidden[n]
             if mode == HIDE_OPTIONS[0] and price_basis(m) == basis and m.price < D(price):
                 expired.add(n)
+    if not persist:
+        return {n: state for n, state in hidden.items() if n not in expired}
     if expired:
         with db:
             for n in expired:
@@ -314,7 +316,9 @@ def shortlist(quotes, cfg, filters=Filters(), watched=()):
     groups = defaultdict(list)
     for m in quotes:
         item, offer = m.item, m.offer
-        m = m.with_allowance(filters.allowance)
+        if offer.market in cfg.stores.excluded:
+            continue
+        m = m.with_allowance(cfg.stores.allowance_for(offer.market, filters.allowance))
         if m.display_savings <= 0:
             continue
         if (
@@ -565,6 +569,32 @@ def export_picks(groups, cfg, visit):
         ]
         writer.writerow([safe_text(v) if isinstance(v, str) else v for v in row])
     return output.getvalue().encode("utf-8-sig")
+
+
+def more_stores(group, quotes, cfg, filters):
+    """Extra offers for explicit inspection only. Retain seller and checkout safeguards."""
+    shown = {m.offer.market for m in group}
+    selected = group[0]
+    candidates = (
+        q
+        for q in quotes
+        if q.item.number == selected.item.number
+        and q.offer.market not in shown
+        and q.offer.condition == selected.offer.condition
+    )
+    safety = Filters(
+        allowance=filters.allowance,
+        hide_owned=filters.hide_owned,
+        delivered=filters.delivered,
+        trusted=filters.trusted,
+        screened=filters.screened,
+        shipping_shown=filters.shipping_shown,
+        min_confidence=filters.min_confidence,
+        verified=filters.verified,
+        sort="Lowest price",
+    )
+    alternatives = shortlist(candidates, cfg, safety)
+    return alternatives[0] if alternatives else []
 
 
 def previous_lows(db, group):

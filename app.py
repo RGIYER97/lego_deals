@@ -35,6 +35,7 @@ from deals import (
     Offer,
     Set,
     Settings,
+    StorePreferences,
     Tier,
     cents,
     complaints,
@@ -590,13 +591,27 @@ def finder_card(group, cfg, photos, visit):
         </div>""")
 
 
+def open_pick(db, group, quotes, cfg, filters, demo, visit):
+    alternatives = finder.more_stores(group, quotes, cfg, filters)
+    history = finder.previous_lows(db, group + alternatives)
+    inspect_pick(group, cfg, demo, history, visit, alternatives)
+
+
 @st.dialog("Compare offers", width="large")
-def inspect_pick(group, cfg, demo, history, visit):
+def inspect_pick(group, cfg, demo, history, visit, alternatives):
     item = group[0].item
     n = item.number
     st.subheader(f"{n} · {item.name}")
     reference = "Verified launch MSRP" if item.verified else "Catalog retail · verify launch MSRP"
     st.caption(f"{item.theme} · {item.pieces:,} pieces · {reference} {money(item.msrp)}")
+    extra_markets = set()
+    if alternatives and st.checkbox(
+        f"Include other stores outside my filters ({len(alternatives)})",
+        key="more_stores_" + n,
+        help="Show additional discounted offers for the same advertised condition. Seller, delivery and purchase confidence requirements still apply.",
+    ):
+        extra_markets = {m.offer.market for m in alternatives}
+        group = group + alternatives
     rows = []
     estimated = any(m.allowance for m in group)
     for m in sorted(group, key=lambda m: (m.display_cost, m.offer.total is None)):
@@ -604,6 +619,11 @@ def inspect_pick(group, cfg, demo, history, visit):
         rows.append(
             {
                 "Store": offer.market,
+                **(
+                    {"Outside filters": "Yes" if offer.market in extra_markets else ""}
+                    if extra_markets
+                    else {}
+                ),
                 **({"Since visit": visit.change(m) or "—"} if visit else {}),
                 **({"With estimate": float(m.display_cost)} if estimated else {}),
                 "Known cost": float(m.price),
@@ -647,6 +667,10 @@ def inspect_pick(group, cfg, demo, history, visit):
         if len(labels) > 1
         else labels[0]
     )
+    if selected in extra_markets:
+        st.info(
+            "This store is outside your current results. Your filters and alerts are unchanged."
+        )
     pick = group[labels.index(selected)]
     offer = pick.offer
     left, right = st.columns(2)
@@ -704,6 +728,10 @@ def inspect_pick(group, cfg, demo, history, visit):
             st.caption(
                 "Strong requires at least 99.5% positive, 500 feedback and 10 recent buyer comments checked, plus your seller minimums."
             )
+    if pick.result.reliability == "Walmart reported":
+        st.caption(
+            "BrickDeals lists Walmart.com as the seller. Confirm the seller on the product page. This label adds no feedback points."
+        )
     ebay_details(pick, demo)
     explain_score(pick)
     rating_details(item, demo)
@@ -910,7 +938,18 @@ def table_view(slot, key):
 
 
 def deal_table(
-    db, groups, comparisons, cfg, watched, visit, *, demo=False, reasons=None, destination=None
+    db,
+    groups,
+    comparisons,
+    cfg,
+    watched,
+    visit,
+    *,
+    quotes,
+    filters,
+    demo=False,
+    reasons=None,
+    destination=None,
 ):
     """Row selections belong to this exact ordering, never a replacement set after filtering."""
     prefix = "personal" if reasons is not None else "deals"
@@ -994,7 +1033,7 @@ def deal_table(
     )
     if b.button("Details", key=prefix + "_details", width="stretch"):
         group = comparisons[numbered[n]]
-        inspect_pick(group, cfg, demo, finder.previous_lows(db, group), visit)
+        open_pick(db, group, quotes, cfg, filters, demo, visit)
     c.download_button(
         "Selected CSV",
         finder.export_picks(chosen, cfg, visit),
@@ -1203,6 +1242,7 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
                 if active
             )
         )
+    store_summary(cfg)
     limits = []
     if min_score:
         limits.append(f"Quality ≥ {min_score}")
@@ -1220,6 +1260,8 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
     if not groups:
         if not quotes and hidden:
             st.info("All available picks are hidden. Open Hidden to restore a set.")
+        elif cfg.stores.excluded and all(m.offer.market in cfg.stores.excluded for m in quotes):
+            st.info("All stores with offers are muted. Review Store preferences in Settings.")
         elif filters.allowance and finder.shortlist(
             quotes, cfg, replace(filters, allowance=D(0)), watched
         ):
@@ -1265,13 +1307,19 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
         help="Download the visible picks in this order. Blank charges are unknown.",
         on_click="ignore",
     )
-    price_label = "Estimated totals before tax" if allowance else "Known costs before tax"
+    price_label = (
+        "Estimated totals before tax"
+        if any(g[0].allowance for g in groups)
+        else "Known costs before tax"
+    )
     summary.markdown(
         f"**{len(groups):,} {'set' if len(groups) == 1 else 'sets'}**{since} · {price_label}. Check missing charges and launch MSRP."
     )
     comparisons = finder.comparison_groups(groups, quotes, cfg, filters, watched)
     if table_view(layout, "deal_layout"):
-        return deal_table(db, groups, comparisons, cfg, watched, visit, demo=demo)
+        return deal_table(
+            db, groups, comparisons, cfg, watched, visit, quotes=quotes, filters=filters, demo=demo
+        )
     for offset in range(0, len(groups), 3):
         for col, visible, group in zip(
             st.columns(3), groups[offset : offset + 3], comparisons[offset : offset + 3]
@@ -1294,7 +1342,7 @@ def show_finder(db, quotes, cfg, watched, demo, library, hidden):
                         key="inspect_" + n,
                         width="stretch",
                     ):
-                        inspect_pick(group, cfg, demo, finder.previous_lows(db, group), visit)
+                        open_pick(db, group, quotes, cfg, filters, demo, visit)
                     if not demo and st.button(
                         "", icon=":material/visibility_off:", help="Hide set", key="hide_pick_" + n
                     ):
@@ -1319,17 +1367,25 @@ def dashboard(db, items, cfg, entries, watched, demo):
             apply_search(finder.default_filters(db))
     hidden = {} if demo else finder.hidden_sets(db, quotes, now)
     allowance = cents(st.session_state.get("find_allowance", 0) or 0)
-    visible = [m.with_allowance(allowance) for m in quotes if m.item.number not in hidden]
+    visible = [
+        m.with_allowance(cfg.stores.allowance_for(m.offer.market, allowance))
+        for m in quotes
+        if m.item.number not in hidden and m.offer.market not in cfg.stores.excluded
+    ]
+    estimated = any(m.allowance for m in visible)
     visible = [m for m in visible if m.display_savings > 0]
     header, *c = st.columns([1.55, 1, 1, 1.15], vertical_alignment="center")
     header.title("Deal finder")
     c[0].metric(
-        "Est. discounted picks" if allowance else "Discounted picks",
+        "Est. discounted picks" if estimated else "Discounted picks",
         len({m.item.number for m in visible}),
     )
-    c[1].metric("Qualifying listings", sum(m.result.qualifies for m in quotes))
+    c[1].metric(
+        "Qualifying listings",
+        sum(m.result.qualifies for m in quotes if m.offer.market not in cfg.stores.excluded),
+    )
     c[2].metric(
-        "Est. 30%+ off · 201+ pieces" if allowance else "30%+ off · 201+ pieces",
+        "Est. 30%+ off · 201+ pieces" if estimated else "30%+ off · 201+ pieces",
         len({m.item.number for m in visible if finder.meets_size_and_discount(m)}),
     )
     if not entries and not demo:
@@ -2038,6 +2094,7 @@ def watch_status(check):
 
 
 def show_watchlist(db, items, cfg, watched):
+    store_summary(cfg)
     selected = personal.manage_lists(db, items, cfg.alerts)
     if selected is not None:
         watched = {n: v for n, v in watched.items() if n in selected}
@@ -2049,7 +2106,9 @@ def show_watchlist(db, items, cfg, watched):
         return
     item_goals = t.item_targets(db)
     now = int(time())
-    checks = t.watch_progress(t.listings(db, cfg, now), watched, item_goals, now, cfg.alerts)
+    checks = t.watch_progress(
+        t.listings(db, cfg, now), watched, item_goals, now, cfg.alerts, stores=cfg.stores
+    )
     blockers = t.personal_blockers(db, cfg.alerts)
     for n, check in checks.items():
         if extra := blockers(n):
@@ -2342,6 +2401,7 @@ def history(db, items):
 
 def alert_controls(db, cfg):
     rules = cfg.alerts
+    store_summary(cfg)
     st.write(f"**{rules.min_pieces}+ pieces · {rules.min_off:g}% off or more**")
     st.caption(
         "Only new qualifying matches and configured price changes trigger notifications. Existing watch targets can narrow the rules further."
@@ -2444,9 +2504,11 @@ def alert_controls(db, cfg):
                         "Set": f"{i.number} · {i.name}",
                         "Store": o.market,
                         "Known cost": float(o.known_cost),
-                        "Alert cost": float(o.known_cost + o.extra_cost(rules.allowance)),
+                        "Alert cost": float(o.known_cost + cfg.stores.extra(o, rules.allowance)),
                         "Room left": float(
-                            t.alert_ceiling(i, rules) - o.known_cost - o.extra_cost(rules.allowance)
+                            t.alert_ceiling(i, rules)
+                            - o.known_cost
+                            - cfg.stores.extra(o, rules.allowance)
                         ),
                         "Delivery": "Confirmed"
                         if o.total is not None
@@ -2512,6 +2574,125 @@ def alert_controls(db, cfg):
     st.subheader("Recent alerts")
 
 
+def store_summary(cfg):
+    parts = []
+    if cfg.stores.excluded:
+        parts.append("Muted stores · " + ", ".join(cfg.stores.excluded))
+    overrides = [
+        f"{market} {money(value)}"
+        for market, value in cfg.stores.allowances.items()
+        if market not in cfg.stores.excluded
+    ]
+    if overrides:
+        parts.append("Custom allowances · " + ", ".join(overrides))
+    if parts:
+        st.caption("   |   ".join(parts) + "   ·   Edit in Settings → Store preferences")
+
+
+def store_preview(db, cfg, now):
+    quotes = list(finder.offers(t.listings(db, cfg, now), now, cfg))
+    collection.annotate(db, quotes)
+    finder.attach_history(db, quotes, now)
+    hidden = finder.hidden_sets(db, quotes, now, persist=False)
+    groups = finder.shortlist(
+        [m for m in quotes if m.item.number not in hidden],
+        cfg,
+        finder.default_filters(db),
+        t.watchlist(db),
+    )
+    alerts = t.alert_preview(db, cfg, now)
+    return {g[0].item.number: g[0] for g in groups}, {item.number for item, _, _ in alerts}
+
+
+def store_preferences(db, cfg):
+    with st.expander("Store preferences"):
+        st.caption(
+            "Mute a store in Top picks, For you, Watchlist and alerts. Explore discounts and Compare stores still show its prices."
+        )
+        markets = sorted(get_args(Market))
+        muted = st.multiselect(
+            "Muted stores", markets, default=cfg.stores.excluded, key="muted_stores"
+        )
+        custom = st.multiselect(
+            "Stores with custom shipping and fee allowances",
+            markets,
+            default=list(cfg.stores.allowances),
+            key="store_allowances",
+        )
+        st.caption(
+            "These amounts replace the general estimate for that store in both deal grids and alerts. An explicit $0 keeps reported costs. Confirmed totals never change. Remove a store from the custom list to use the general estimate again."
+        )
+        amounts = {}
+        if custom:
+            cols = st.columns(min(3, len(custom)))
+            for i, market in enumerate(custom):
+                amounts[market] = cents(
+                    cols[i % len(cols)].number_input(
+                        f"{market} allowance ($)",
+                        0.0,
+                        999999.99,
+                        value=float(cfg.stores.allowances.get(market, 0)),
+                        step=1.0,
+                        key="custom_shipping_" + market,
+                    )
+                )
+        updated = cfg.model_copy(
+            update={"stores": StorePreferences(excluded=muted, allowances=amounts)}
+        )
+        with st.container(horizontal=True):
+            if st.button("Save store preferences", type="primary"):
+                t.save_config(db, updated)
+                st.session_state.stores_saved = True
+                st.rerun()
+            preview = st.button("Preview store changes")
+        if st.session_state.pop("stores_saved", False):
+            st.success("Store preferences saved.")
+        if preview:
+            now = int(time())
+            before, old_alerts = store_preview(db, cfg, now)
+            after, new_alerts = store_preview(db, updated, now)
+            switched = [
+                n
+                for n, m in after.items()
+                if n in before and before[n].offer.market != m.offer.market
+            ]
+            st.info(
+                f"Preview only · Startup results {len(before)} → {len(after)} sets · {len(switched)} changed stores · Alert matches {len(old_alerts)} → {len(new_alerts)} sets"
+            )
+            changes = []
+            for n in sorted(set(before) | set(after)):
+                left, right = before.get(n), after.get(n)
+                if (
+                    left
+                    and right
+                    and left.offer.market == right.offer.market
+                    and left.display_cost == right.display_cost
+                ):
+                    continue
+                changes.append(
+                    {
+                        "Set": f"{n} · {(right or left).item.name}",
+                        "Current store": left.offer.market if left else "—",
+                        "Current price": float(left.display_cost) if left else None,
+                        "Proposed store": right.offer.market if right else "—",
+                        "Proposed price": float(right.display_cost) if right else None,
+                    }
+                )
+            if changes:
+                st.dataframe(
+                    changes,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        k: st.column_config.NumberColumn(format="$%.2f")
+                        for k in ("Current price", "Proposed price")
+                    },
+                )
+            st.caption(
+                "Startup picks use saved filters and estimates. Alert counts use your saved rules. Prices are before tax. No alerts were sent."
+            )
+
+
 def configure(db, cfg, items):
     st.caption(
         "Credentials are loaded from the project's .env. Restart after changing keys. Connected status requires a successful refresh."
@@ -2574,6 +2755,7 @@ def configure(db, cfg, items):
                     Settings(
                         zip_code=zipcode,
                         alerts=cfg.alerts,
+                        stores=cfg.stores,
                         positive=pos,
                         feedback=score,
                         themes=themes,
@@ -2583,6 +2765,7 @@ def configure(db, cfg, items):
                 )
                 st.rerun()
 
+    store_preferences(db, cfg)
     with st.expander(
         f"Fan ratings · {sum(bool(i.stars) for i in items.values()):,} of {len(items):,} sets rated"
     ):
@@ -2611,6 +2794,7 @@ def configure(db, cfg, items):
 
 
 def personal_deals(db, quotes, cfg, watched, suggestions, use_startup, budget, now):
+    store_summary(cfg)
     filters = finder.default_filters(db) if use_startup else finder.Filters()
     a, b, c = st.columns([2, 1.5, 2])
     order = a.selectbox(
@@ -2651,7 +2835,10 @@ def personal_deals(db, quotes, cfg, watched, suggestions, use_startup, budget, n
     filters = replace(filters, allowance=cents(extra))
     if use_startup:
         st.caption(
-            f"Startup minimums · {filters.percent}% off · Quality {filters.min_score}/100 · Confidence {filters.min_confidence}/100 · {filters.min_stars:g} stars. Other saved limits still apply."
+            f"Startup minimums · {filters.percent}% off · Quality {filters.min_score}/100"
+            + (f" · Confidence {filters.min_confidence}/100" if filters.min_confidence else "")
+            + (f" · {filters.min_stars:g} stars" if filters.min_stars else "")
+            + ". Other saved limits still apply."
         )
     collection.annotate(db, quotes)
     finder.attach_history(db, quotes, now)
@@ -2690,7 +2877,16 @@ def personal_deals(db, quotes, cfg, watched, suggestions, use_startup, budget, n
     )
     if table_view(layout, "personal_layout"):
         return deal_table(
-            db, groups, comparisons, cfg, watched, visit, reasons=by_number, destination=destination
+            db,
+            groups,
+            comparisons,
+            cfg,
+            watched,
+            visit,
+            quotes=quotes,
+            filters=filters,
+            reasons=by_number,
+            destination=destination,
         )
     photos = st.checkbox("Show set photos", True, key="rec_photos")
     for offset in range(0, len(groups), 3):
@@ -2709,9 +2905,7 @@ def personal_deals(db, quotes, cfg, watched, suggestions, use_startup, budget, n
                     if m.offer.url:
                         st.link_button("Offer ↗", m.offer.url, key="rec_offer" + n)
                     if st.button("Details", key="rec_detail" + n):
-                        inspect_pick(
-                            comparison, cfg, False, finder.previous_lows(db, comparison), visit
-                        )
+                        open_pick(db, comparison, quotes, cfg, filters, False, visit)
                     if st.button(
                         "Saved" if saved else "Watch", key="rec_watch" + n, disabled=saved
                     ):
@@ -2911,6 +3105,21 @@ def main():
                 if runs:
                     failures = sum(info.startswith("Failed") for _, _, info in runs)
                     st.caption(f"Last check · {t.when(runs[0][1])}")
+                    if report := st.session_state.pop("store_retry_result", None):
+                        st.caption(report)
+                    if (
+                        failures
+                        and (failed := t.failed_stores(db))
+                        and st.button(
+                            f"Retry failed store reports ({len(failed)})",
+                            width="stretch",
+                            disabled=not cfg.zip_code,
+                            help="Checks only failed BrickDeals.us stores. No notifications or other marketplace lookups.",
+                        )
+                    ):
+                        with st.spinner("Retrying store reports…"):
+                            st.session_state.store_retry_result = t.retry_store_reports(db)
+                        st.rerun()
                     with st.expander(
                         f"Source status · {failures} failed" if failures else "Source status"
                     ):

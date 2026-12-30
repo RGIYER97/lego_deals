@@ -311,3 +311,127 @@ def test_preview_saves_only_on_request_and_filters_survive_navigation(tmp_path, 
     assert app.text_input(key="find_query").value == "Rivendell"
     assert app.selectbox(key="find_sort").value == "Lowest price"
     assert app.checkbox(key="deal_layout").value
+
+
+def test_store_overrides_before_ranking_and_alerting(db):
+    from deals import StorePreferences
+
+    entries = [
+        quote(db, 340),
+        quote(db, 344, "Target"),
+        quote(db, 346, "Walmart", shipping=0, fees=0),
+    ]
+    cfg = Settings(
+        zip_code="10001",
+        alerts=AlertRules(allowance=9),
+        stores=StorePreferences(allowances={"Amazon": 12, "Target": 0}),
+    )
+    t.save_config(db, cfg)
+    for _, offer, *_ in entries:
+        t.record(db, "10316", offer, "Live", cfg.zip_code, NOW)
+    quotes = list(f.offers(entries, NOW, cfg))
+    filters = f.Filters(sort="Lowest price", allowance=D(9))
+    (group,) = f.shortlist(quotes, cfg, filters)
+    assert [(m.offer.market, m.display_cost) for m in group] == [
+        ("Target", 344),
+        ("Walmart", 346),
+        ("Amazon", 352),
+    ]
+    assert t.alert_preview(db, cfg, NOW)[0][1].market == "Target"
+    assert "Target" in t.notify(db, entries, {}, NOW)[0]
+    check = t.watch_progress(entries, {"10316": None}, {}, NOW, cfg.alerts, stores=cfg.stores)[
+        "10316"
+    ]
+    assert check.matches and check.offer.market == "Target"
+    assert t.settings(db) == cfg
+
+
+def test_muted_stores_and_estimate_credit(db):
+    from deals import StorePreferences
+
+    entries = [quote(db, 305), quote(db, 310, "Target"), quote(db, 340, "eBay", us_shipping=D(4))]
+    cfg = Settings(
+        zip_code="10001", stores=StorePreferences(excluded=["Amazon"], allowances={"eBay": 10})
+    )
+    t.save_config(db, cfg)
+    quotes = list(f.offers(entries, NOW, cfg))
+    (group,) = f.shortlist(quotes, cfg, f.Filters(sort="Lowest price"))
+    assert group[0].offer.market == "Target" and not group[0].other_store
+    assert group[1].display_cost == 350 and group[1].allowance == 6
+    assert not f.shortlist(quotes, cfg, f.Filters(stores=("Amazon",)))
+    assert len(quotes) == 3
+    assert not t.notify(db, [entries[0], entries[2]], {}, NOW)
+    assert "Target" in t.notify(db, entries, {}, NOW)[0]
+    assert not t.watch_progress(
+        entries[:1], {"10316": None}, {}, NOW, cfg.alerts, stores=cfg.stores
+    )
+
+
+def test_store_preview_then_save_and_reopen_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "HOME", tmp_path)
+    with closing(t.connect()) as db, db:
+        t.save_config(db, CFG)
+        for entry in [quote(db, 300), quote(db, 310, "Target")]:
+            t.record(db, "10316", entry[1], "Live", CFG.zip_code, int(time()))
+    app = AppTest.from_file(str(t.ROOT / "app.py"), default_timeout=20).run()
+
+    def click(label):
+        next(w for w in app.main.button if w.label == label).click().run()
+        assert not app.exception
+
+    app.sidebar.radio[0].set_value("Settings").run()
+    app.multiselect(key="muted_stores").set_value(["Amazon"])
+    app.multiselect(key="store_allowances").set_value(["Target"]).run()
+    app.number_input(key="custom_shipping_Target").set_value(5)
+    click("Preview store changes")
+    assert app.dataframe[0].value["Proposed price"].tolist() == [315]
+    with closing(t.connect()) as db:
+        assert t.settings(db) == CFG
+    click("Save store preferences")
+    click("Save settings")
+    with closing(t.connect()) as db:
+        cfg = t.settings(db)
+        assert cfg.stores.excluded == ["Amazon"] and cfg.stores.allowances == {"Target": 5}
+        assert cfg.alerts == CFG.alerts
+    app.sidebar.radio[0].set_value("Deals").run()
+    assert not app.exception and any("Muted stores" in caption.value for caption in app.caption)
+
+
+def test_extra_stores_relax_price_limits_and_keep_safeguards(db):
+    from deals import StorePreferences
+
+    cfg = Settings(
+        zip_code="10001", stores=StorePreferences(excluded=["LEGO"], allowances={"Target": 5})
+    )
+    entries = [
+        quote(db, 290),
+        quote(db, 300, "Target"),
+        quote(db, 299, "Target"),
+        quote(db, 280, "LEGO"),
+        quote(db, 275, "Walmart", condition="Unconfirmed new"),
+        quote(db, 250, "eBay", positive=80),
+    ]
+    quotes = list(f.offers(entries, NOW, cfg))
+    filters = f.Filters(budget=D(295), stores=("Amazon",))
+    (group,) = f.shortlist(quotes, cfg, filters)
+    (extra,) = f.more_stores(group, quotes, cfg, filters)
+    assert extra.offer.market == "Target" and extra.display_cost == 304
+    assert not f.more_stores(group, quotes, cfg, f.Filters(delivered=True))
+    assert not f.more_stores(group, quotes, cfg, f.Filters(trusted=True))
+    assert len(group) == 1
+
+
+def test_more_stores_dialog_keeps_filters(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "HOME", tmp_path)
+    with closing(t.connect()) as db, db:
+        t.save_config(db, CFG)
+        for entry in [quote(db, 300), quote(db, 310, "Target")]:
+            t.record(db, "10316", entry[1], "Live", CFG.zip_code, int(time()))
+    app = AppTest.from_file(str(t.ROOT / "app.py"), default_timeout=20).run()
+    app.number_input(key="find_budget").set_value(305).run()
+    app.button(key="inspect_10316").click().run()
+    assert not app.exception and len(app.dataframe[0].value) == 1
+    app.checkbox(key="more_stores_10316").check().run()
+    assert not app.exception
+    assert app.dataframe[0].value["Outside filters"].tolist() == ["", "Yes"]
+    assert app.number_input(key="find_budget").value == 305

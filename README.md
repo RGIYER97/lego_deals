@@ -23,6 +23,14 @@ Double-click **Open LEGO Deal Finder.command**. If the dashboard is already runn
 - **Compare** or **Details** shows one matching offer per store. Choose a store for its seller checks, charges and prior 30-day low when available. The low uses local observations for the same set and condition across stores, comparing item prices and delivered totals separately. Choose **Verify this listing** to enter confirmed details.
 - The bookmark saves the set to **Watchlist**, where you can adjust alert targets. **Filters → Show set photos** controls catalog photos loaded by set number from Brickset. Check the seller’s own listing for condition.
 
+### Adjust store preferences
+
+Open **Settings → Store preferences**. The defaults include all stores and use the general allowances. No fan rating is required unless you set a minimum in a filter or alert rule.
+
+- **Muted stores** removes a retailer from Top picks, discounted recommendations, watchlist matches, price comparisons used for ranking and alerts. Other eligible stores for the same set can still appear. The app keeps scanning and recording prices, so you can still inspect these stores in **Compare stores** or **Explore discounts**.
+- **Stores with custom shipping and fee allowances** lets you replace the general estimate at specific retailers in the finder and alerts. For example, a $40 item with a $5 US shipping estimate and an $8 store allowance displays at $48. Confirmed shipping and fees are always included. A complete delivered quote gets no allowance. A $0 override keeps the reported cost. Remove the override to return to the general amount.
+- **Preview store changes** compares the startup results and the number of sets matching your alert rules. It shows sets that would gain or lose a match, change price or switch stores. It leaves your settings, visit history and notifications unchanged. **Save store preferences** applies the choices to existing and future searches. Resetting a search keeps these store preferences.
+
 ### Compare several sets at once
 
 Turn on **Compact table** in **Deals → Top picks** or the discounted views of **For you**. The table uses the same leading offer per set as the cards. Click a heading to sort, or use the main sort control to change how the leading offer is chosen. Open **Details** for the selected set to check other stores and seller evidence.
@@ -53,7 +61,7 @@ Your view and filters stay available when you switch sidebar pages during a sess
 
 Enter **Missing charges ($)** on Top picks to see which offers stay below retail after checkout. For example, an $8 estimate changes a $30 listing with $4 known shipping and unknown fees to $42. The same estimate leaves a confirmed $34 delivered price unchanged. Enter zero to return to known costs only.
 
-- The estimate applies once per incomplete offer. When the price already includes a US shipping estimate, only the difference is added. For example, an $8 allowance adds $3 if a $5 shipping estimate is already included. Cards, budget and savings filters, price sorts and the comparison table use the adjusted cost. **Lowest price** can switch stores when the estimate changes. **Delivered only** always requires actual shipping and fee quotes.
+- Store-specific allowances in Settings take precedence. The estimate applies once per incomplete offer. When the price already includes a US shipping estimate, only the difference is added. For example, an $8 allowance adds $3 if a $5 shipping estimate is already included. Cards, budget and savings filters, price sorts and the comparison table use the adjusted cost. **Lowest price** can switch stores when the estimate changes. **Delivered only** always requires actual shipping and fee quotes.
 - Saved searches remember this amount. CSV exports keep the estimate separate from reported costs. The checkout calculator starts with the estimate and lets you replace it for an individual quote.
 - Price history, visit changes, seller checks, deal scores and store gaps use reported amounts. This browsing estimate never changes a stored quote or your notification rules. Set a separate **Alert allowance ($)** under **Smart alert rules** if you want a similar check for alerts.
 
@@ -65,6 +73,8 @@ Enter **Missing charges ($)** on Top picks to see which offers stay below retail
 - **CSV** downloads one row per visible set in display order, including the current visit filter. Blank charges mean unknown and zero means a quoted zero. The file includes the store, price comparison, verification status, seller information and listing link. Check times are in UTC.
 
 ### Store comparisons and saved searches
+
+Open **Details** or **Compare** and choose **Include other stores outside my filters** when available. The extra rows show one discounted offer per additional store for the same advertised condition. These offers can exceed your price limit or miss the discount threshold. They still respect muted stores, seller checks, purchase confidence, shipping requirements and verified MSRP filters. They appear only in the comparison window.
 
 - **Saved searches** saves a named copy of your Top picks filters and sort order locally. Select the name to apply it again. Counts show current matches, new sets or stores, and price drops. The visit tabs apply separately. Select **Replace an existing search with this name** to update a search. Removing a search keeps your watchlist and price history.
 - **Biggest store gap** ranks picks by the dollar difference from the cheapest comparable offer at another store. Comparisons use all eligible discounted offers for that set, including stores outside your filters. The condition and available shipping and fee information must match. The same store appearing in several feeds counts once. Gaps based on incomplete charges can change at checkout.
@@ -113,12 +123,14 @@ If .env is missing, copy .env.example to .env in this directory and fill only th
 | [Brickset](https://brickset.com/article/52666) | Personal API key for catalog imports. |
 | [Amazon via Brickset](https://brickset.com/feed/amazon/us) | With Brickset configured, refresh checks US Bargain Watch discounts published in the past 24 hours. The latest report per matching set appears as a provisional new-set price. Verify the offer and condition on Amazon. Repeat checks of the same publication count once. |
 | [LEGO US Sale](https://www.lego.com/en-us/categories/sales-and-deals) | Checks in-stock US dollar offers on the public sale page. The product link and SKU must match the catalog set. |
-| [BrickDeals.us](https://www.brickdeals.us/) | Checks Amazon, Target, Walmart, Macy's, Scheels, Fleet Farm and HobbyTown separately. Target, Macy's and Scheels use the site's Mavely referral links. Check availability and delivery for your ZIP. |
+| [BrickDeals.us](https://www.brickdeals.us/) | Checks Amazon, Target, Walmart, Macy's, Scheels, Fleet Farm and HobbyTown separately. Target, Macy's and Scheels use validated Mavely referral links. Walmart offers link to the product ID. **Walmart reported** means the source explicitly lists Walmart.com as the seller. It adds no seller feedback points. Check availability and delivery for your ZIP. |
 | [BrickFact](https://brickfact.com/retailer/walmart-com-55) | Public US pages for Walmart, Best Buy, LEGO and [eBay](https://brickfact.com/retailer/ebay-93). Featured prices link to the comparison page. Seller feedback and delivery still need confirmation. |
 | [BrickDiscounts](https://brickdiscounts.com/) | Public LEGO and eBay deals across the linked US pages, up to 20 pages per refresh. eBay reports expire after six hours and LEGO reports after 24 hours. Works independently of eBay production access. |
 | [Slickdeals](https://slickdeals.net/newsearch.php?q=lego&searcharea=deals&searchin=first&rss=1) | Public LEGO feed. Community reports can surface stores such as Target and Mercari when a post identifies them. There is no direct inventory scan for those stores. |
 | [BrickPicker](https://brickpicker.com/developers/api) | Optional `BRICKPICKER_KEY` with retail API access. Checks in-stock Walmart prices for up to ten watched sets per run or one set via **Refresh this set**. |
 | [r/legodeal](https://www.reddit.com/r/legodeal/new/) | Automatic checks require authorized Reddit API access. Set `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` and `REDDIT_USERNAME` for the read-only feed. Without those, use **Explore discounts → Import an r/legodeal post** to save a title and full post URL locally. |
+
+If a BrickDeals.us store fails, use **Retry failed store reports** in the sidebar. The retry checks only those failed stores and updates their prices without sending alerts. It leaves unrelated sources alone.
 
 These public retailer pages need no keys. In **Explore discounts → More filters**, select a price source and a store to see its matches. BrickDeals.us prices expire 24 hours after the store page’s published update. LEGO and BrickFact timestamps record when the app read the page. A sale can have started earlier and the price may change at checkout. Reported prices can trigger item-price alerts but cannot satisfy a delivered target or qualify for **Best Deals** without verification.
 
@@ -152,7 +164,7 @@ The app checks up to eight due histories per refresh. Lookups send public set nu
 
 ### Deal quality and purchase confidence
 
-You can filter or sort by either score. Open **Details** or **Compare** for a breakdown. A starting screen of 35+ quality, 30%+ discount and 4+ fan stars excludes unrated sets. It can still surface low-confidence leads. Check shipping, fees, condition and the seller before buying.
+You can filter or sort by either score. Open **Details** or **Compare** for a breakdown. Try a starting screen of 35+ quality and 30%+ discount. Leave minimum fan stars at zero to include unrated sets. It can still surface low-confidence leads. Check shipping, fees, condition and the seller before buying.
 
 **Deal quality** divides the points earned by the maximum available for the price comparisons, scaled to 100. Missing comparisons are omitted. If retail is the only data point, a 30% discount earns 18 of 30 points, or 60/100. Known charges and reported US shipping estimates count.
 
@@ -189,7 +201,7 @@ You can filter or sort by either score. Open **Details** or **Compare** for a br
 Open **Alerts → Smart alert rules**. The defaults are at least 201 pieces and 30% off. Change the minimum pieces, discount, dollar savings, deal quality, purchase confidence and fan stars. Owned sets are skipped by default. You can limit all alerts to one named list. Optionally require watched sets, confirmed delivered totals, sellers meeting your minimums or fully qualifying Best deals. **Current matches** previews saved rules against recent offers without sending or resetting notifications.
 
 - **Preview without saving** compares the proposed rules with the saved rules using the same current offers. The summary counts distinct sets added and removed. The table shows matching offers, so a set may appear more than once. Previewing leaves saved settings, notifications and repeat-alert history untouched. Use **Save alert rules** to apply the changes.
-- **Alert allowance ($)** defaults to zero. Enter a reserve for uncertain shipping and fees. For a $60 item with $5 estimated US shipping, an $8 allowance raises the price used for the alert from $65 to $68. An explicit shipping quote is a known charge. A complete delivered quote gets no reserve.
+- **Alert allowance ($)** defaults to zero. A custom store allowance takes precedence. Enter a reserve for uncertain shipping and fees. For a $60 item with $5 estimated US shipping, an $8 allowance raises the price used for the alert from $65 to $68. An explicit shipping quote is a known charge. A complete delivered quote gets no reserve.
 - **Alert cost** applies the reserve to percentage and dollar savings checks, offer ranking and watchlist progress. **Room left** shows how much more the price can rise under those two savings rules. Item targets still use the item price. A reserve cannot establish delivery costs, improve confidence or create a price drop. Repeat alerts compare reported costs.
 - Watchlist targets narrow these rules. Missing charges never satisfy a delivered target. Every known charge counts toward the discount. The alert labels incomplete quotes and unverified MSRP.
 - A match can alert again after a further price drop (5% by default) or after an observed price above the limit returns to target. You can disable alerts for smaller price drops from a different seller on general catalog matches.

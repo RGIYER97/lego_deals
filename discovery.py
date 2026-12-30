@@ -1,5 +1,6 @@
 """US comparison sites and dated community reports. Prices always need checkout review."""
 
+import base64
 import html
 import json
 import os
@@ -104,9 +105,25 @@ def lego_sale(client, items, stamp):
     raise ValueError("Missing LEGO US sale list")
 
 
+class StoreFeedError(ValueError):
+    """Safe, fixed messages for the dashboard when a store feed cannot be read."""
+
+
 def brickdeals_link(link, slug, number):
     href = link.get("href", "")
     product = link.get("data-id", "")
+    # Some stores now publish a local card URL and a separate encoded referral.
+    if slug in {"target", "walmart", "macys", "scheels"} and href.startswith("?"):
+        if href != f"?marketplace={slug}&itemId={product}":
+            return
+        encoded = link.get("data-u", "")
+        if not encoded or len(encoded) > 512:
+            return
+        try:
+            href = base64.b64decode(encoded, validate=True).decode("ascii")
+        except ValueError:
+            return
+        # Fall through to the same strict store, product and host checks as plain links.
     if slug == "amazon":
         match = re.fullmatch(r"https://www\.amazon\.com/dp/([A-Z0-9]{10})(?:\?.*)?", href)
         if match and match[1] == product:
@@ -134,11 +151,11 @@ def brickdeals(client, items, stamp, *, slug):
     page = BeautifulSoup(response.text, "html.parser")
     updated = page.select_one(".last-updated-time")
     if not updated:
-        raise ValueError("Missing BrickDeals.us update time")
+        raise StoreFeedError("Store page has no update time")
     local = datetime.strptime(updated.get_text(strip=True), "Last updated on %m/%d/%Y %I:%M %p PT")
     seen = int(local.replace(tzinfo=ZoneInfo("America/Los_Angeles")).timestamp())
     if not stamp - MAX_AGE < seen <= stamp:
-        raise ValueError("Unexpected BrickDeals.us update time")
+        raise StoreFeedError("Store timestamp is in the future or at least 24 hours old")
     # Secondary links in the same card can belong to a different store.
     cards = page.select("div.description > a.productLink")
     parsed = False
@@ -173,9 +190,16 @@ def brickdeals(client, items, stamp, *, slug):
         source = "BrickDeals.us"
         if url.startswith("https://mavely.app.link/"):
             source += " referral link"
-        yield seen, quote_for(item, market, price, url, source)
+        quote = quote_for(item, market, price, url, source)
+        if slug == "walmart" and any(
+            field.get_text(strip=True) == "Walmart.com"
+            and str(field.previous_sibling).strip() == "Sold by:"
+            for field in link.parent.select("span.value")
+        ):
+            quote.seller = "Walmart.com"
+        yield seen, quote
     if not parsed:
-        raise ValueError("Missing BrickDeals.us store listings")
+        raise StoreFeedError("No valid store cards found · check links and page format")
 
 
 def brickfact(client, items, stamp, *, stores=BRICKFACT_STORES):

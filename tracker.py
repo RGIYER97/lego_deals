@@ -24,7 +24,18 @@ import discovery
 import ebay_history
 import ratings
 import sources
-from deals import GRADES, Benchmark, D, Offer, Result, Set, Settings, evaluate, issues
+from deals import (
+    GRADES,
+    Benchmark,
+    D,
+    Offer,
+    Result,
+    Set,
+    Settings,
+    StorePreferences,
+    evaluate,
+    issues,
+)
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
@@ -284,6 +295,13 @@ def listings(db, cfg, stamp=None):
         if origin == "LEGO US Sale" and o.market == "LEGO" and r.reliability == "Unknown":
             r.reliability = "LEGO direct"
             r.evidence["Seller evidence"] = 20
+        if (
+            origin == "BrickDeals.us · Walmart"
+            and o.market == "Walmart"
+            and o.seller == "Walmart.com"
+            and r.reliability == "Unknown"
+        ):
+            r.reliability = "Walmart reported"
         result.append((item, o, r, b, origin, seen))
     # Completed sales have priority. Asking prices can supply up to half the market points.
     for entry, alternative, store in comparable_prices(result, stamp, cfg):
@@ -359,7 +377,10 @@ def comparable_prices(entries, now, cfg):
             continue
         key = (item.number, offer.condition, offer.shipping_basis, offer.fees is not None)
         stores = groups[key]
-        stores[offer.market] = min(offer.known_cost, stores.get(offer.market, offer.known_cost))
+        # Keep all reported quotes in the visit snapshot so unmuting a store
+        # does not manufacture new deals. Omit muted stores from rival prices.
+        if offer.market not in cfg.stores.excluded:
+            stores[offer.market] = min(offer.known_cost, stores.get(offer.market, offer.known_cost))
         eligible.append((entry, stores))
     for entry, stores in eligible:
         alternatives = (
@@ -504,9 +525,12 @@ class AlertCheck:
         )
 
 
-def alert_checks(entries, watched, item_limits, stamp, rules, *, preview):
+def alert_checks(entries, watched, item_limits, stamp, rules, *, preview, stores=None):
     """Evaluate each applicable target. The watchlist can also explain non-price blockers."""
+    stores = stores or StorePreferences()
     for item, offer, result, _, origin, seen in entries:
+        if offer.market in stores.excluded:
+            continue
         if origin != "Live" and origin not in discovery.PROVIDERS:
             continue
         if preview:
@@ -540,7 +564,7 @@ def alert_checks(entries, watched, item_limits, stamp, rules, *, preview):
         item_limit = item_limits.get(item.number)
         price = offer.known_cost
         ceiling = alert_ceiling(item, rules)
-        extra = offer.extra_cost(rules.allowance)
+        extra = stores.extra(offer, rules.allowance)
         blockers = []
         if item.pieces < rules.min_pieces:
             blockers.append(f"Needs {rules.min_pieces:,}+ pieces")
@@ -592,10 +616,12 @@ def alert_checks(entries, watched, item_limits, stamp, rules, *, preview):
             )
 
 
-def best_target_prices(entries, watched, item_limits, stamp, rules, *, preview=False):
+def best_target_prices(entries, watched, item_limits, stamp, rules, *, preview=False, stores=None):
     best = {}
     held = set()
-    for item, check in alert_checks(entries, watched, item_limits, stamp, rules, preview=preview):
+    for item, check in alert_checks(
+        entries, watched, item_limits, stamp, rules, preview=preview, stores=stores
+    ):
         # A price miss rearms alerts. Missing information must not rearm them.
         if check.blockers:
             continue
@@ -617,11 +643,13 @@ def best_target_prices(entries, watched, item_limits, stamp, rules, *, preview=F
     return {key: row for key, row in best.items() if not (key in held and row[0][0])}
 
 
-def watch_progress(entries, watched, item_limits, stamp, rules):
+def watch_progress(entries, watched, item_limits, stamp, rules, *, stores=None):
     """Prefer a match, then the smallest required price drop, then a blocked quote."""
     best = {}
     relevant = (entry for entry in entries if entry[0].number in watched)
-    for item, check in alert_checks(relevant, watched, item_limits, stamp, rules, preview=True):
+    for item, check in alert_checks(
+        relevant, watched, item_limits, stamp, rules, preview=True, stores=stores
+    ):
         if item.number not in best or check.priority < best[item.number].priority:
             best[item.number] = check
     return best
@@ -663,21 +691,24 @@ def alert_preview(db, cfg, stamp):
         stamp,
         cfg.alerts,
         preview=True,
+        stores=cfg.stores,
     )
     unique = {}
     for rank, _, item, offer, result, origin in matches.values():
         if not rank[0]:
             unique[key_for(offer, origin)] = item, offer, result
     return sorted(
-        unique.values(), key=lambda row: row[1].known_cost + row[1].extra_cost(cfg.alerts.allowance)
+        unique.values(),
+        key=lambda row: row[1].known_cost + cfg.stores.extra(row[1], cfg.alerts.allowance),
     )
 
 
 def notify(db, entries, watched, stamp):
     messages = []
-    rules = settings(db).alerts
+    cfg = settings(db)
+    rules = cfg.alerts
     best = best_target_prices(
-        alert_scope(db, entries, rules), watched, item_targets(db), stamp, rules
+        alert_scope(db, entries, rules), watched, item_targets(db), stamp, rules, stores=cfg.stores
     )
     alerted = set()
     for key, (rank, limit, item, offer, result, origin) in best.items():
@@ -728,7 +759,7 @@ def notify(db, entries, watched, stamp):
             f"${price:.2f} {basis} · ${item.msrp:.2f} {reference} · {offer.market} · "
             f"{advertised_condition(offer, origin)}"
         )
-        if extra := offer.extra_cost(rules.allowance):
+        if extra := cfg.stores.extra(offer, rules.allowance):
             estimated = price + extra
             summary += f" · Est. ${estimated:.2f} with ${extra:.2f} extra ({100 * (1 - estimated / item.msrp):.1f}% off)"
         if origin in discovery.PROVIDERS:
@@ -821,6 +852,10 @@ def refresh_reports(db, client, items, watched_items, zipcode, stamp, only=None,
                 key = (offer.market, offer.id)
                 if key not in quotes or seen > quotes[key][0]:
                     quotes[key] = seen, offer
+        except discovery.StoreFeedError as exc:
+            with db:
+                status(db, name, f"Failed · {exc}")
+            continue
         except (
             httpx.HTTPError,
             ValueError,
@@ -857,6 +892,27 @@ def refresh_reports(db, client, items, watched_items, zipcode, stamp, only=None,
 
 
 def refresh_brickdiscounts(db):
+    return _public_refresh(db, ["BrickDiscounts"])
+
+
+def failed_stores(db):
+    return [
+        name
+        for (name,) in db.execute(
+            "SELECT source FROM runs WHERE source LIKE 'BrickDeals.us · %' AND status LIKE 'Failed%' ORDER BY source"
+        )
+        if name in discovery.PROVIDERS
+    ]
+
+
+def retry_store_reports(db):
+    names = failed_stores(db)
+    if not names:
+        return "No failed store reports."
+    return _public_refresh(db, names)
+
+
+def _public_refresh(db, names):
     """Update public US reports without sending desktop alerts or querying other marketplaces."""
     cfg = settings(db)
     if not cfg.zip_code:
@@ -878,16 +934,19 @@ def refresh_brickdiscounts(db):
         with httpx.Client(
             timeout=15, headers={"User-Agent": "PersonalLEGODealFinder/1.0"}
         ) as client:
-            refresh_reports(
-                db,
-                client,
-                items,
-                [item for item in items if item.number in watched],
-                cfg.zip_code,
-                int(time()),
-                provider="BrickDiscounts",
-            )
-        return db.execute("SELECT status FROM runs WHERE source='BrickDiscounts'").fetchone()[0]
+            results = []
+            watched_items = [item for item in items if item.number in watched]
+            for name in names:
+                refresh_reports(
+                    db, client, items, watched_items, cfg.zip_code, int(time()), provider=name
+                )
+                info = db.execute("SELECT status FROM runs WHERE source=?", (name,)).fetchone()[0]
+                results.append(
+                    info
+                    if name == "BrickDiscounts"
+                    else name.removeprefix("BrickDeals.us · ") + " · " + info
+                )
+        return " | ".join(results)
 
 
 def sync(db, only=None):

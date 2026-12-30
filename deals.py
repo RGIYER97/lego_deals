@@ -108,7 +108,20 @@ class AlertRules(Model):
     ebay_low_only: bool = False
 
 
+class StorePreferences(Model):
+    excluded: list[Market] = Field(default_factory=list)
+    allowances: dict[Market, Money] = Field(default_factory=dict)
+
+    def allowance_for(self, market, default):
+        # An explicit zero is intentional, even with a nonzero default.
+        return self.allowances.get(market, default)
+
+    def extra(self, offer, default):
+        return offer.extra_cost(self.allowance_for(offer.market, default))
+
+
 class Settings(Model):
+    stores: StorePreferences = Field(default_factory=StorePreferences)
     alerts: AlertRules = Field(default_factory=AlertRules)
     zip_code: str = Field(default="", pattern=r"^(\d{5})?$")
     positive: D = Field(default=99, ge=0, le=100)
