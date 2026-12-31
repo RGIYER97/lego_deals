@@ -31,6 +31,14 @@ Open **Settings → Store preferences**. The defaults include all stores and use
 - **Stores with custom shipping and fee allowances** lets you replace the general estimate at specific retailers in the finder and alerts. For example, a $40 item with a $5 US shipping estimate and an $8 store allowance displays at $48. Confirmed shipping and fees are always included. A complete delivered quote gets no allowance. A $0 override keeps the reported cost. Remove the override to return to the general amount.
 - **Preview store changes** compares the startup results and the number of sets matching your alert rules. It shows sets that would gain or lose a match, change price or switch stores. It leaves your settings, visit history and notifications unchanged. **Save store preferences** applies the choices to existing and future searches. Resetting a search keeps these store preferences.
 
+### Brick Owl shipping
+
+Brick Owl’s [availability API](https://www.brickowl.com/api_docs) filters lots by destination country but supplies no seller shipping charge. The [site terms](https://www.brickowl.com/terms) restrict scraping to the API. The finder never requests a quote from a seller or changes your cart.
+
+- **For an exact price**, open **Compare stores**, choose the set, expand **Brick Owl shipping** and select the seller and lot. You can also open the shipping form from **Details** or **Compare** on a Brick Owl deal. Check shipping for one set at your ZIP on the linked listing. Enter zero for confirmed free shipping or no fees. Leave unknown fees blank. **Save shipping** updates known costs, scores and alert checks. Delivered targets require both charges.
+- The quote stays on this device for up to 24 hours and applies only to a current listing with the same lot, seller, set, condition, URL, price and ZIP. **Compare stores** lets you update or remove it even if the deal leaves your results. The original item history stays intact.
+- **For an estimate**, open **Settings → Store preferences → Brick Owl shipping estimate (%)**. Enter 50 to budget $15 for shipping on a $30 item, then preview or save the change. Zero disables this option by default. When shipping is unknown, Top picks, recommendations and alerts use the larger of this estimate and the applicable fixed allowance. Saving shipping replaces the percentage estimate. A separate fixed allowance can still cover missing fees. Estimates never count as confirmed delivery or change price history or deal scores.
+
 ### Compare several sets at once
 
 Turn on **Compact table** in **Deals → Top picks** or the discounted views of **For you**. The table uses the same leading offer per set as the cards. Click a heading to sort, or use the main sort control to change how the leading offer is chosen. Open **Details** for the selected set to check other stores and seller evidence.

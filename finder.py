@@ -318,7 +318,7 @@ def shortlist(quotes, cfg, filters=Filters(), watched=()):
         item, offer = m.item, m.offer
         if offer.market in cfg.stores.excluded:
             continue
-        m = m.with_allowance(cfg.stores.allowance_for(offer.market, filters.allowance))
+        m = m.with_allowance(cfg.stores.allowance_for(offer, filters.allowance))
         if m.display_savings <= 0:
             continue
         if (

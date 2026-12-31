@@ -262,6 +262,59 @@ def show_result(item, o, r, b, origin, seen, cfg):
             search_links(item, prefix, o.condition)
 
 
+def owl_editor(item, offer, cfg):
+    st.text(f"{offer.seller} · lot {offer.id} · {money(offer.price)} for one set")
+    if offer.url:
+        st.link_button("Check shipping on Brick Owl ↗", offer.url)
+    st.caption(
+        "Check the seller, lot and destination on Brick Owl. Enter the cost for one set. "
+        "Use 0 only for confirmed free shipping or no fees. Leave unknown fees blank. "
+        "Your quote applies for 24 hours while this listing, price and ZIP match."
+    )
+    token = t.owl_signature(item.number, offer, cfg.zip_code)
+    with st.form(f"owl_{token}_{offer.shipping}_{offer.fees}"):
+        a, b = st.columns(2)
+        shipping = a.number_input(
+            "Brick Owl shipping ($)",
+            min_value=0.0,
+            step=0.01,
+            value=float(offer.shipping) if offer.shipping is not None else None,
+        )
+        fees = b.number_input(
+            "Brick Owl fees ($)",
+            min_value=0.0,
+            step=0.01,
+            value=float(offer.fees) if offer.fees is not None else None,
+        )
+        save = st.form_submit_button("Save shipping", type="primary")
+        clear = offer.shipping is not None and st.form_submit_button("Remove quote")
+    if not (save or clear):
+        return
+    if save and shipping is None:
+        st.error("Enter the shipping charge first.")
+        return
+    try:
+        with closing(t.connect()) as db:
+            t.save_owl_quote(
+                db, item.number, offer, cfg.zip_code, int(time()), None if clear else shipping, fees
+            )
+    except ValidationError:
+        st.error("Enter nonnegative amounts with at most two decimal places.")
+        return
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    if clear:
+        message = "Removed shipping quote"
+    else:
+        cost = offer.price + cents(shipping) + cents(fees or 0)
+        basis = "before fees and tax" if fees is None else "before tax"
+        difference = "below" if cost <= item.msrp else "above"
+        message = f"Saved shipping · {money(cost)} {basis} · {abs(100 * (1 - cost / item.msrp)):.1f}% {difference} retail"
+    st.session_state.owl_message = f"Brick Owl · {item.number} · {offer.seller} · {message}"
+    st.rerun()
+
+
 def checkout_calculator(pick, cfg):
     with st.expander("Checkout calculator"):
         st.caption(
@@ -531,10 +584,16 @@ def finder_card(group, cfg, photos, visit):
     complete = offer.total is not None
     if m.result.qualifies:
         status = "Qualifies"
+    elif offer.market == "Brick Owl" and m.origin == "Live" and offer.shipping is not None:
+        status = f"Your shipping {money(offer.shipping)} · " + (
+            "review" if complete else "check fees"
+        )
     elif complete:
         status = "Delivered · review"
     elif offer.us_shipping is not None:
         status = f"Incl. {money(offer.us_shipping)} US shipping est."
+    elif cfg.stores.owl_rate(offer) and m.allowance:
+        status = "Est. shipping & fees · verify"
     elif offer.shipping is None and offer.fees is None:
         status = "Check shipping & fees"
     else:
@@ -732,6 +791,9 @@ def inspect_pick(group, cfg, demo, history, visit, alternatives):
         st.caption(
             "BrickDeals lists Walmart.com as the seller. Confirm the seller on the product page. This label adds no feedback points."
         )
+    if not demo and pick.origin == "Live" and offer.market == "Brick Owl":
+        with st.expander("Brick Owl shipping", expanded=True):
+            owl_editor(item, offer, cfg)
     ebay_details(pick, demo)
     explain_score(pick)
     rating_details(item, demo)
@@ -1368,7 +1430,7 @@ def dashboard(db, items, cfg, entries, watched, demo):
     hidden = {} if demo else finder.hidden_sets(db, quotes, now)
     allowance = cents(st.session_state.get("find_allowance", 0) or 0)
     visible = [
-        m.with_allowance(cfg.stores.allowance_for(m.offer.market, allowance))
+        m.with_allowance(cfg.stores.allowance_for(m.offer, allowance))
         for m in quotes
         if m.item.number not in hidden and m.offer.market not in cfg.stores.excluded
     ]
@@ -2283,7 +2345,20 @@ def compare_stores(db, items, cfg, demo):
                             st.error("Check each amount and use at most two decimal places.")
     now = int(time())
     rows = []
-    for _, offer, result, _, origin, seen in t.store_quotes(db, cfg, n, now):
+    quotes = t.store_quotes(db, cfg, n, now)
+    lots = {
+        o.id: o for _, o, _, _, origin, _ in quotes if origin == "Live" and o.market == "Brick Owl"
+    }
+    if not demo and lots:
+        with st.expander("Brick Owl shipping"):
+            lot = st.selectbox(
+                "Brick Owl seller and lot",
+                sorted(lots, key=lambda lot: lots[lot].price),
+                format_func=lambda lot: f"{lots[lot].seller} · {money(lots[lot].price)} · #{lot}",
+                key="owl_lot_" + n,
+            )
+            owl_editor(item, lots[lot], cfg)
+    for _, offer, result, _, origin, seen in quotes:
         rows.append(
             {
                 "Store": offer.market,
@@ -2583,6 +2658,10 @@ def store_summary(cfg):
         for market, value in cfg.stores.allowances.items()
         if market not in cfg.stores.excluded
     ]
+    if cfg.stores.owl_shipping_percent and "Brick Owl" not in cfg.stores.excluded:
+        parts.append(
+            f"Brick Owl shipping estimate · {cfg.stores.owl_shipping_percent}% when unknown"
+        )
     if overrides:
         parts.append("Custom allowances · " + ", ".join(overrides))
     if parts:
@@ -2636,8 +2715,24 @@ def store_preferences(db, cfg):
                         key="custom_shipping_" + market,
                     )
                 )
+        owl_percent = st.number_input(
+            "Brick Owl shipping estimate (%)",
+            0,
+            200,
+            value=cfg.stores.owl_shipping_percent,
+            key="owl_percent",
+            help="Enter 50 to budget $15 shipping for a $30 item. Use 0 to disable.",
+        )
+        st.caption(
+            "For unknown Brick Owl shipping, deals and alerts use the larger of the percentage estimate and the fixed allowance. "
+            "Saving actual shipping stops the percentage estimate. A fixed allowance can still cover unknown fees."
+        )
         updated = cfg.model_copy(
-            update={"stores": StorePreferences(excluded=muted, allowances=amounts)}
+            update={
+                "stores": StorePreferences(
+                    excluded=muted, allowances=amounts, owl_shipping_percent=owl_percent
+                )
+            }
         )
         with st.container(horizontal=True):
             if st.button("Save store preferences", type="primary"):
@@ -3141,6 +3236,8 @@ def main():
                 if saved != 1
                 else "Watching the selected set. Existing price targets are unchanged."
             )
+        if message := st.session_state.pop("owl_message", None):
+            st.success(message)
         if page != "Deals":
             st.title({"Browse sets": "Set catalog"}.get(page, page))
         if page == "Settings":

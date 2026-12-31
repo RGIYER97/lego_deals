@@ -112,12 +112,34 @@ class StorePreferences(Model):
     excluded: list[Market] = Field(default_factory=list)
     allowances: dict[Market, Money] = Field(default_factory=dict)
 
-    def allowance_for(self, market, default):
+    owl_shipping_percent: int = Field(default=0, ge=0, le=200)
+
+    def owl_rate(self, offer):
+        if offer.market == "Brick Owl" and offer.shipping is None and offer.us_shipping is None:
+            return D(self.owl_shipping_percent) / 100
+        return D(0)
+
+    def allowance_for(self, offer, default):
         # An explicit zero is intentional, even with a nonzero default.
-        return self.allowances.get(market, default)
+        fixed = self.allowances.get(offer.market, default)
+        rate = self.owl_rate(offer)
+        return max(fixed, cents(offer.price * rate)) if rate else fixed
 
     def extra(self, offer, default):
-        return offer.extra_cost(self.allowance_for(offer.market, default))
+        return offer.extra_cost(self.allowance_for(offer, default))
+
+    def required_drop(self, offer, default, ceiling):
+        """Recalculate percentage shipping at the target price, rounded to cents."""
+        gap = offer.known_cost + self.extra(offer, default) - ceiling
+        rate = self.owl_rate(offer)
+        if gap <= 0 or not rate:
+            return max(D(0), gap)
+        available = ceiling - (offer.fees or 0)
+        target = cents(available / (1 + rate))
+        if target + cents(target * rate) > available:
+            target -= CENT
+        fixed = self.allowances.get(offer.market, default)
+        return offer.price - min(target, available - fixed)
 
 
 class Settings(Model):

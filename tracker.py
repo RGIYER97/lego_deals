@@ -72,6 +72,9 @@ def connect(path=None):
     CREATE TABLE IF NOT EXISTS watch(number TEXT PRIMARY KEY, target TEXT);
     CREATE TABLE IF NOT EXISTS item_watch(number TEXT PRIMARY KEY, target TEXT);
     CREATE TABLE IF NOT EXISTS target_hits(number TEXT, condition TEXT, basis TEXT, price TEXT, PRIMARY KEY(number,condition,basis));
+    CREATE TABLE IF NOT EXISTS owl_quotes(
+        key TEXT PRIMARY KEY, signature TEXT NOT NULL, quoted INTEGER NOT NULL,
+        shipping TEXT NOT NULL, fees TEXT);
     CREATE TABLE IF NOT EXISTS offers(key TEXT PRIMARY KEY, number TEXT, origin TEXT, zip TEXT, seen INTEGER, doc TEXT);
     CREATE TABLE IF NOT EXISTS history(key TEXT, number TEXT, condition TEXT, seen INTEGER, price TEXT, PRIMARY KEY(key,seen));
     CREATE TABLE IF NOT EXISTS item_history(key TEXT, number TEXT, condition TEXT, seen INTEGER, price TEXT, PRIMARY KEY(key,seen));
@@ -92,6 +95,12 @@ def connect(path=None):
                 SELECT key,number,'Sealed',seen,json_extract(doc,'$.price')
                 FROM offers WHERE key LIKE 'Live:Brick Owl:%' AND json_extract(doc,'$.condition')='Sealed'""")
             db.execute("PRAGMA user_version=1")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+                db.execute("ALTER TABLE target_hits ADD COLUMN owl_item TEXT")
+                db.execute("PRAGMA user_version=2")
     if not db.execute("SELECT 1 FROM catalog LIMIT 1").fetchone():
         with (ROOT / "catalog.csv").open() as f, db:
             for row in csv.DictReader(f):
@@ -205,6 +214,62 @@ def key_for(o, origin):
     return f"{origin}:{o.market}:{o.id}"
 
 
+def owl_signature(number, offer, zipcode):
+    # A listing URL can cover several lots. Tie checkout costs to one exact purchase.
+    identity = (
+        number,
+        offer.id,
+        offer.seller,
+        offer.url,
+        offer.condition,
+        f"{offer.price:.2f}",
+        zipcode,
+    )
+    return sha256(repr(identity).encode()).hexdigest()
+
+
+def save_owl_quote(db, number, offer, zipcode, stamp, shipping, fees=None):
+    """Store a local checkout quote separately so scans can replace the raw listings."""
+    key = key_for(offer, "Live")
+    signature = owl_signature(number, offer, zipcode)
+    with db:
+        if shipping is None:
+            db.execute("DELETE FROM owl_quotes WHERE key=? AND signature=?", (key, signature))
+            return
+        row = db.execute(
+            "SELECT doc, seen FROM offers WHERE key=? AND number=? AND zip=? AND origin='Live'",
+            (key, number, zipcode),
+        ).fetchone()
+        current = Offer.model_validate_json(row["doc"]) if row else None
+        if (
+            not zipcode
+            or settings(db).zip_code != zipcode
+            or current is None
+            or current.market != "Brick Owl"
+            or current.shipping is not None
+            or not current.active
+            or not current.fixed
+            or not 0 <= stamp - row["seen"] <= lifetime(current, "Live")
+            or owl_signature(number, current, zipcode) != signature
+        ):
+            raise ValueError(
+                "Listing or destination changed. Refresh the set and recheck shipping."
+            )
+        validated = Offer.model_validate(
+            {**current.model_dump(), "shipping": shipping, "fees": fees}
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO owl_quotes VALUES (?,?,?,?,?)",
+            (
+                key,
+                signature,
+                stamp,
+                str(validated.shipping),
+                str(validated.fees) if fees is not None else None,
+            ),
+        )
+
+
 def record(db, number, o, origin, zipcode, stamp):
     key = key_for(o, origin)
     db.execute(
@@ -273,6 +338,12 @@ def listings(db, cfg, stamp=None):
         rates[item.theme].append(item.msrp / item.pieces)
     themes = {theme: median(values) for theme, values in rates.items() if len(values) >= 2}
     lows = {}
+    owl_quotes = {
+        row["key"]: row
+        for row in db.execute(
+            "SELECT * FROM owl_quotes WHERE quoted > ? AND quoted <= ?", (stamp - DAY, stamp)
+        )
+    }
     ebay_windows = ebay_history.windows(db, stamp)
     result = []
     for key, number, origin, zipcode, seen, doc in db.execute("SELECT * FROM offers"):
@@ -282,6 +353,21 @@ def listings(db, cfg, stamp=None):
             o.concerns.append("Stale • recheck availability")
         if cfg.zip_code != zipcode or not zipcode:
             o.concerns.append("Recheck destination ZIP")
+        quote = owl_quotes.get(key)
+        if (
+            quote
+            and origin == "Live"
+            and o.market == "Brick Owl"
+            and o.shipping is None
+            and zipcode
+            and cfg.zip_code == zipcode
+            and 0 <= stamp - seen <= lifetime(o, origin)
+            and quote["signature"] == owl_signature(number, o, zipcode)
+        ):
+            o.shipping = D(quote["shipping"])
+            if o.fees is None and quote["fees"] is not None:
+                o.fees = D(quote["fees"])
+            o.concerns.append(f"Your Brick Owl shipping quote from {when(quote['quoted'])}")
         b = benchmark(db, number, o.condition, stamp)
         basis = o.total is None
         lookup = (number, o.condition, seen, basis)
@@ -601,7 +687,8 @@ def alert_checks(entries, watched, item_limits, stamp, rules, *, preview, stores
             if basis == "delivered" and offer.total is None and not rules.delivered_only:
                 reasons.append("Delivery cost missing")
             gap = max(
-                D(0), price + extra - ceiling, target_price - limit if limit is not None else D(0)
+                stores.required_drop(offer, rules.allowance, ceiling),
+                target_price - limit if limit is not None else D(0),
             )
             conflict = ""
             if price - gap <= item.msrp * D(".30"):
@@ -719,13 +806,20 @@ def notify(db, entries, watched, stamp):
         if missed:
             db.execute("DELETE FROM target_hits WHERE " + lookup, key)
             continue
-        last = db.execute("SELECT price FROM target_hits WHERE " + lookup, key).fetchone()
+        prior = db.execute(
+            "SELECT price, owl_item FROM target_hits WHERE " + lookup, key
+        ).fetchone()
+        last = D(prior["price"]) if prior else None
+        # When a checkout quote expires, compare item prices so disappearing
+        # charges alone cannot generate a price-drop alert.
+        if prior and prior["owl_item"] and offer.market == "Brick Owl" and offer.shipping is None:
+            last = D(prior["owl_item"])
         seller = offer.market + ":" + offer.seller
         trigger = "Target reached" if limit else "Discount match"
         if last:
-            trigger = f"Down ${D(last[0]) - price:.2f} since last alert"
-        if last and price > D(last[0]) * (100 - rules.repeat_drop) / 100:
-            if not rules.seller_changes or key[2] != "catalog" or price >= D(last[0]):
+            trigger = f"Down ${last - price:.2f} since last alert"
+        if last and price > last * (100 - rules.repeat_drop) / 100:
+            if not rules.seller_changes or key[2] != "catalog" or price >= last:
                 continue
             previous = db.execute(
                 "SELECT seller FROM notices WHERE number=? AND condition=? ORDER BY id DESC LIMIT 1",
@@ -734,12 +828,16 @@ def notify(db, entries, watched, stamp):
             if not previous or previous[0] == seller:
                 continue
             trigger = "Lower price from another seller"
-        db.execute("INSERT OR REPLACE INTO target_hits VALUES(?,?,?,?)", (*key, str(price)))
+        owl_item = (
+            str(offer.price) if offer.market == "Brick Owl" and offer.shipping is not None else None
+        )
+        save_hit = "INSERT OR REPLACE INTO target_hits(number,condition,basis,price,owl_item) VALUES(?,?,?,?,?)"
+        db.execute(save_hit, (*key, str(price), owl_item))
         # Removing a watch must not repeat a price already reported for that set.
         if limit:
             db.execute(
-                "INSERT OR REPLACE INTO target_hits VALUES(?,?,'catalog',?)",
-                (item.number, key[1], str(price)),
+                save_hit,
+                (item.number, key[1], "catalog", str(price), owl_item),
             )
         listing_key = key_for(offer, origin)
         if listing_key in alerted:
@@ -1129,6 +1227,7 @@ def refresh(db, only=None):
     with db:
         db.execute("DELETE FROM history WHERE seen<?", (stamp - 180 * DAY,))
         db.execute("DELETE FROM item_history WHERE seen<?", (stamp - 180 * DAY,))
+        db.execute("DELETE FROM owl_quotes WHERE quoted<=?", (stamp - DAY,))
         db.execute("DELETE FROM offers WHERE seen<?", (stamp - 7 * DAY,))
         # A provider outage can leave recent prices visible, but must not issue new alerts.
         entries = [
